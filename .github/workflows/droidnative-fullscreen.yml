@@ -1,4 +1,4 @@
-name: DroidNative Fullscreen APK V7
+name: DroidNative Fullscreen APK V8
 on:
   workflow_dispatch:
   push:
@@ -74,8 +74,8 @@ jobs:
               private var keyboardLarge = false''')
           change('        root.addView(column, FrameLayout.LayoutParams(MATCH, MATCH))', '''        desktopKeyboard = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.rgb(22, 27, 34))
-                      setPadding(dp(2), dp(2), dp(2), dp(2))
+                      setBackgroundColor(Color.rgb(35, 40, 46))
+                      setPadding(dp(4), dp(3), dp(4), dp(4))
                       visibility = View.GONE
                   }
                   column.addView(desktopKeyboard, LinearLayout.LayoutParams(MATCH, dp(180)))
@@ -170,12 +170,12 @@ jobs:
                       k(if (keyboardShift) shifted else plain, KeyEvent.KEYCODE_0 + digit)
                   }
                   fun symbol(plain: String, shifted: String, code: Int) = k(if (keyboardShift) shifted else plain, code)
-                  val top = if (keyboardFn) (1..12).map { k("F$it", KeyEvent.KEYCODE_F1 + it - 1) } else listOf(k("Esc", KeyEvent.KEYCODE_ESCAPE)) + numberKeys() + k("⌫", KeyEvent.KEYCODE_DEL, 1.3f)
-                  val row2 = if (keyboardFn) listOf(k("Esc", KeyEvent.KEYCODE_ESCAPE), k("Home", KeyEvent.KEYCODE_MOVE_HOME), k("End", KeyEvent.KEYCODE_MOVE_END), k("PgUp", KeyEvent.KEYCODE_PAGE_UP), k("PgDn", KeyEvent.KEYCODE_PAGE_DOWN), k("Ins", KeyEvent.KEYCODE_INSERT), k("Del", KeyEvent.KEYCODE_FORWARD_DEL)) else listOf(k("Tab", KeyEvent.KEYCODE_TAB, 1.25f)) + letters("qwertyuiop") + symbol("[", "{", KeyEvent.KEYCODE_LEFT_BRACKET) + symbol("]", "}", KeyEvent.KEYCODE_RIGHT_BRACKET)
-                  val row3 = if (keyboardFn) listOf(symbol("`", "~", KeyEvent.KEYCODE_GRAVE), symbol("-", "_", KeyEvent.KEYCODE_MINUS), symbol("=", "+", KeyEvent.KEYCODE_EQUALS), symbol("[", "{", KeyEvent.KEYCODE_LEFT_BRACKET), symbol("]", "}", KeyEvent.KEYCODE_RIGHT_BRACKET), symbol(";", ":", KeyEvent.KEYCODE_SEMICOLON), symbol("'", "\"", KeyEvent.KEYCODE_APOSTROPHE), symbol("\\", "|", KeyEvent.KEYCODE_BACKSLASH)) else listOf(k("Ctrl", -2, 1.4f)) + letters("asdfghjkl") + symbol(";", ":", KeyEvent.KEYCODE_SEMICOLON) + k("Enter", KeyEvent.KEYCODE_ENTER, 1.5f)
-                  val row4 = listOf(k("Shift", -1, 1.5f)) + letters("zxcvbnm") + listOf(symbol(",", "<", KeyEvent.KEYCODE_COMMA), symbol(".", ">", KeyEvent.KEYCODE_PERIOD), symbol("/", "?", KeyEvent.KEYCODE_SLASH), k("↑", KeyEvent.KEYCODE_DPAD_UP))
-                  val row5 = listOf(k("Fn / #", -4, 1.5f), k("Alt", -3), k("Ctrl", -2), k("Space", KeyEvent.KEYCODE_SPACE, 4f), k("←", KeyEvent.KEYCODE_DPAD_LEFT), k("↓", KeyEvent.KEYCODE_DPAD_DOWN), k("→", KeyEvent.KEYCODE_DPAD_RIGHT), k("Size", -5, 1.2f), k("Hide", -6, 1.2f))
-                  for (keys in listOf(top, row2, row3, row4, row5)) {
+                  addClipboardBar()
+                  val top = if (keyboardFn) numberKeys() else letters("qwertyuiop")
+                  val row2 = if (keyboardFn) listOf(symbol("@", "@", KeyEvent.KEYCODE_2).copy(extraShift = true), symbol("#", "#", KeyEvent.KEYCODE_3).copy(extraShift = true), symbol("$", "$", KeyEvent.KEYCODE_4).copy(extraShift = true), symbol("-", "_", KeyEvent.KEYCODE_MINUS), symbol("=", "+", KeyEvent.KEYCODE_EQUALS), symbol("[", "{", KeyEvent.KEYCODE_LEFT_BRACKET), symbol("]", "}", KeyEvent.KEYCODE_RIGHT_BRACKET), symbol(";", ":", KeyEvent.KEYCODE_SEMICOLON), k("Tab", KeyEvent.KEYCODE_TAB)) else letters("asdfghjkl")
+                  val row3 = if (keyboardFn) listOf(k("Esc", KeyEvent.KEYCODE_ESCAPE), k("Ctrl", -2), k("Alt", -3), k("←", KeyEvent.KEYCODE_DPAD_LEFT), k("↑", KeyEvent.KEYCODE_DPAD_UP), k("↓", KeyEvent.KEYCODE_DPAD_DOWN), k("→", KeyEvent.KEYCODE_DPAD_RIGHT), k("⌫", KeyEvent.KEYCODE_DEL, 1.4f)) else listOf(k("⇧", -1, 1.4f)) + letters("zxcvbnm") + k("⌫", KeyEvent.KEYCODE_DEL, 1.4f)
+                  val row4 = listOf(k(if (keyboardFn) "ABC" else "?123", -4, 1.5f), symbol(",", "<", KeyEvent.KEYCODE_COMMA), k("space", KeyEvent.KEYCODE_SPACE, 4.5f), symbol(".", ">", KeyEvent.KEYCODE_PERIOD), symbol("/", "?", KeyEvent.KEYCODE_SLASH), k("↵", KeyEvent.KEYCODE_ENTER, 1.5f))
+                  for (keys in listOf(top, row2, row3, row4)) {
                       val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                       desktopKeyboard.addView(row, LinearLayout.LayoutParams(MATCH, 0, 1f))
                       for (key in keys) {
@@ -190,20 +190,86 @@ jobs:
                               text = key.label
                               contentDescription = key.label
                               gravity = Gravity.CENTER
-                              textSize = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) 12f else 10f
+                              textSize = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) 15f else 17f
                               maxLines = 1
                               setTextColor(Color.WHITE)
                               isFocusable = false
                               isFocusableInTouchMode = false
                               background = GradientDrawable().apply {
-                                  cornerRadius = dp(4).toFloat()
-                                  setColor(if (selected) Color.rgb(47, 110, 175) else if (key.code < 0) Color.rgb(55, 67, 80) else Color.rgb(44, 51, 61))
+                                  cornerRadius = dp(6).toFloat()
+                                  setColor(if (selected) Color.rgb(47, 110, 175) else if (key.code < 0) Color.rgb(55, 67, 80) else Color.rgb(65, 72, 80))
                               }
                               setOnClickListener { pressDesktopKey(key) }
                           }
-                          row.addView(button, LinearLayout.LayoutParams(0, MATCH, key.weight).apply { setMargins(dp(1), dp(1), dp(1), dp(1)) })
+                          row.addView(button, LinearLayout.LayoutParams(0, MATCH, key.weight).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
                       }
                   }
+              }
+
+              private fun clipboardText(): String? {
+                  if (!hasWindowFocus()) return null
+                  val cm = getSystemService(android.content.ClipboardManager::class.java)
+                  val clip = cm.primaryClip ?: return null
+                  if (clip.itemCount == 0) return null
+                  return clip.getItemAt(0).text?.toString()?.takeIf { it.isNotEmpty() }
+              }
+
+              private fun addClipboardBar() {
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  desktopKeyboard.addView(bar, LinearLayout.LayoutParams(MATCH, dp(34)))
+                  val pill = TextView(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(12), 0, dp(12), 0)
+                      setTextColor(Color.WHITE)
+                      textSize = 12f
+                      maxLines = 1
+                      ellipsize = android.text.TextUtils.TruncateAt.END
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(18).toFloat()
+                          setColor(Color.rgb(65, 72, 80))
+                      }
+                      isFocusable = false
+                      setOnClickListener {
+                          val value = clipboardText() ?: return@setOnClickListener
+                          val target = windows[DesktopState.focused] ?: return@setOnClickListener
+                          fun insert() {
+                              if (windows[DesktopState.focused] !== target) return
+                              val ok = target.input.createInputConnection(android.view.inputmethod.EditorInfo()).commitText(value, 1)
+                              if (!ok) android.widget.Toast.makeText(this@DesktopActivity, "Paste not accepted by this window", android.widget.Toast.LENGTH_SHORT).show()
+                          }
+                          if (value.contains('\n') || value.contains('\r')) {
+                              android.app.AlertDialog.Builder(this@DesktopActivity)
+                                  .setTitle("Paste multiple lines?")
+                                  .setMessage("Terminal commands may execute when pasted.")
+                                  .setNegativeButton("Cancel", null)
+                                  .setPositiveButton("Paste") { _, _ -> insert() }.show()
+                          } else insert()
+                      }
+                  }
+                  bar.addView(pill, LinearLayout.LayoutParams(0, dp(30), 1f))
+                  bar.addView(TextView(this).apply {
+                      text = "⌄"
+                      textSize = 22f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                      setOnClickListener { keyboardManual = false; setDesktopKeyboard(false) }
+                  }, LinearLayout.LayoutParams(dp(42), MATCH))
+                  fun refresh() {
+                      val value = clipboardText()
+                      pill.visibility = if (value == null) View.INVISIBLE else View.VISIBLE
+                      pill.text = value?.let { "▣  " + it.replace('\n', ' ').replace('\r', ' ').take(100) } ?: ""
+                  }
+                  refresh()
+                  bar.post(object : Runnable {
+                      override fun run() {
+                          if (!bar.isAttachedToWindow || !keyboardShown) return
+                          refresh()
+                          bar.postDelayed(this, 750L)
+                      }
+                  })
               }
 
               private fun pressDesktopKey(key: DeskKey) {
@@ -399,7 +465,7 @@ jobs:
           p.write_text(s.replace('android:taskAffinity="app.droidnative.desktop"', 'android:taskAffinity="${applicationId}.desktop"'))
           p = Path('app/src/main/res/values/strings.xml')
           s = p.read_text()
-          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen V7<'))
+          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen V8<'))
           PY
           git diff --check
       - name: Set up Android SDK command-line tools
@@ -429,11 +495,11 @@ jobs:
       - name: Save APK and source patch
         run: |
           mkdir -p output
-          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen-V7.apk
+          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen-V8.apk
           git diff > output/fullscreen-source.patch
           git rev-parse HEAD > output/upstream-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: DroidNative-Fullscreen-V7
+          name: DroidNative-Fullscreen-V8
           path: output/
           if-no-files-found: error
