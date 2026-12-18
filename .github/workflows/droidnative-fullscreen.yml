@@ -68,7 +68,12 @@ jobs:
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK missing}}"
           # yes receives SIGPIPE once sdkmanager has consumed its answers.
           (yes | sdkmanager --licenses) || true
-          sdkmanager 'platforms;android-37' 'build-tools;37.0.0' 'ndk;29.0.14206865' 'cmake;4.1.2'
+          sdkmanager --sdk_root="$SDK" --install 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;29.0.14206865' 'cmake;4.1.2'
+          test -f "$SDK/platforms/android-37.0/android.jar"
+          # Compatibility for tooling that still resolves API 37 without .0.
+          if [ ! -e "$SDK/platforms/android-37" ]; then
+            ln -s android-37.0 "$SDK/platforms/android-37"
+          fi
           printf 'sdk.dir=%s\n' "$SDK" > local.properties
       - name: Build ARM64 native libraries
         run: bash native-host/build.sh arm64-v8a
