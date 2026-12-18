@@ -1,4 +1,4 @@
-name: DroidNative Fullscreen APK V8
+name: DroidNative Fullscreen APK V9
 on:
   workflow_dispatch:
   push:
@@ -456,7 +456,7 @@ jobs:
           s = p.read_text()
           old = 'applicationId = "app.droidnative"'
           assert s.count(old) == 1
-          s = s.replace(old, 'applicationId = "app.droidnative.fullscreen.v7"')
+          s = s.replace(old, 'applicationId = "app.droidnative.fullscreen.v9"')
           old = 'abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")'
           assert s.count(old) == 1
           p.write_text(s.replace(old, 'abiFilters += listOf("arm64-v8a")'))
@@ -465,7 +465,7 @@ jobs:
           p.write_text(s.replace('android:taskAffinity="app.droidnative.desktop"', 'android:taskAffinity="${applicationId}.desktop"'))
           p = Path('app/src/main/res/values/strings.xml')
           s = p.read_text()
-          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen V8<'))
+          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen V9<'))
           PY
           git diff --check
       - name: Set up Android SDK command-line tools
@@ -495,11 +495,11 @@ jobs:
       - name: Save APK and source patch
         run: |
           mkdir -p output
-          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen-V8.apk
+          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen-V9.apk
           git diff > output/fullscreen-source.patch
           git rev-parse HEAD > output/upstream-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: DroidNative-Fullscreen-V8
+          name: DroidNative-Fullscreen-V9
           path: output/
           if-no-files-found: error
