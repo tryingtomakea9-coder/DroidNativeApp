@@ -1,4 +1,4 @@
-name: DroidNative Fullscreen APK V5
+name: DroidNative Fullscreen APK V6
 on:
   workflow_dispatch:
   push:
@@ -61,12 +61,210 @@ jobs:
           change('val i = insets.getInsets(WindowInsets.Type.systemBars() or\n                    WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())', 'val i = insets.getInsets(WindowInsets.Type.ime())')
           change('        super.onResume()\n        reloadWallpaper()', '        super.onResume()\n        reloadWallpaper()\n        applyImmersiveDesktop()')
           change('        super.onWindowFocusChanged(hasFocus)\n        this.hasFocus', '        super.onWindowFocusChanged(hasFocus)\n        if (hasFocus) applyImmersiveDesktop()\n        this.hasFocus')
+          # In-desktop keyboard: no Android IME is needed for desktop windows.
+          change('    private var keyboardShown = false', '''    private var keyboardShown = false
+              private lateinit var desktopKeyboard: LinearLayout
+              private var keyboardShift = false
+              private var keyboardCtrl = false
+              private var keyboardAlt = false
+              private var keyboardFn = false
+              private var keyboardManual = false
+              private var keyboardImeBottom = 0
+              private var keyboardImeRight = 0
+              private var keyboardLarge = false''')
+          change('        root.addView(column, FrameLayout.LayoutParams(MATCH, MATCH))', '''        desktopKeyboard = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.rgb(22, 27, 34))
+                      setPadding(dp(2), dp(2), dp(2), dp(2))
+                      visibility = View.GONE
+                  }
+                  column.addView(desktopKeyboard, LinearLayout.LayoutParams(MATCH, dp(180)))
+                  root.addView(column, FrameLayout.LayoutParams(MATCH, MATCH))
+                  root.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob ->
+                      if (b - t != ob - ot) resizeDesktopKeyboard(b - t)
+                  }
+                  renderDesktopKeyboard()''')
+          change('                (handle.layoutParams as FrameLayout.LayoutParams).setMargins(0, 0, i.right + dp(8), i.bottom + dp(8))\n                keyboardShown = insets.isVisible(WindowInsets.Type.ime())', '''                keyboardImeBottom = i.bottom
+                          keyboardImeRight = i.right
+                          updateKeyboardHandle()''')
+          change('            DesktopState.focused = 0\n            updateTaskButtons()', '            DesktopState.focused = 0\n            keyboardManual = false\n            setDesktopKeyboard(false)\n            updateTaskButtons()')
+          change('        if (old != w.tid) {\n            val active = compositor.textInputToplevel == w.tid', '        if (old != w.tid) {\n            keyboardManual = false\n            setDesktopKeyboard(false)\n            val active = compositor.textInputToplevel == w.tid')
+          start = s.index('    fun showKeyboard(w: DesktopWindowView, show: Boolean) {')
+          end = s.index('    override fun dispatchKeyEvent(event: KeyEvent): Boolean {', start)
+          s = s[:start] + r'''    private fun physicalKeyboardAttached(): Boolean =
+                  android.view.InputDevice.getDeviceIds().any { id ->
+                      val d = android.view.InputDevice.getDevice(id)
+                      d != null && !d.isVirtual && d.keyboardType == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC
+                  }
+
+              private fun resizeDesktopKeyboard(rootHeight: Int) {
+                  if (!::desktopKeyboard.isInitialized || rootHeight <= 0) return
+                  val portrait = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+                  val fraction = if (keyboardLarge) 0.52f else if (portrait) 0.32f else 0.42f
+                  val h = (rootHeight * fraction).roundToInt().coerceAtMost(dp(if (keyboardLarge) 340 else 280))
+                  val lp = desktopKeyboard.layoutParams
+                  if (h > 0 && lp.height != h) {
+                      lp.height = h
+                      desktopKeyboard.layoutParams = lp
+                  }
+                  updateKeyboardHandle()
+              }
+
+              private fun updateKeyboardHandle() {
+                  if (!::handle.isInitialized || !::desktopKeyboard.isInitialized) return
+                  val kb = if (keyboardShown) desktopKeyboard.layoutParams.height.coerceAtLeast(0) else 0
+                  val lp = handle.layoutParams as? FrameLayout.LayoutParams ?: return
+                  val right = keyboardImeRight + dp(8)
+                  val bottom = keyboardImeBottom + kb + dp(8)
+                  if (lp.rightMargin != right || lp.bottomMargin != bottom) {
+                      lp.setMargins(0, 0, right, bottom)
+                      handle.layoutParams = lp
+                  }
+              }
+
+              private fun setDesktopKeyboard(show: Boolean) {
+                  if (!::desktopKeyboard.isInitialized) return
+                  keyboardShown = show
+                  desktopKeyboard.visibility = if (show) View.VISIBLE else View.GONE
+                  if (!show) {
+                      keyboardShift = false
+                      keyboardCtrl = false
+                      keyboardAlt = false
+                      keyboardFn = false
+                  }
+                  if (show) renderDesktopKeyboard()
+                  resizeDesktopKeyboard((desktopKeyboard.parent as View).height)
+                  updateKeyboardHandle()
+              }
+
+              fun showKeyboard(w: DesktopWindowView, show: Boolean) {
+                  if (DesktopState.focused != w.tid) return
+                  if (show) {
+                      if (!keyboardManual && physicalKeyboardAttached()) return
+                      getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(w.content.windowToken, 0)
+                      setDesktopKeyboard(true)
+                  } else if (!keyboardManual) {
+                      setDesktopKeyboard(false)
+                  }
+              }
+
+              fun toggleKeyboard() {
+                  val w = windows[DesktopState.focused] ?: return
+                  keyboardManual = !keyboardShown
+                  if (keyboardShown) setDesktopKeyboard(false) else showKeyboard(w, true)
+              }
+
+              private data class DeskKey(val label: String, val code: Int = 0, val weight: Float = 1f, val extraShift: Boolean = false)
+
+              private fun renderDesktopKeyboard() {
+                  if (!::desktopKeyboard.isInitialized) return
+                  desktopKeyboard.removeAllViews()
+                  fun k(label: String, code: Int, weight: Float = 1f) = DeskKey(label, code, weight)
+                  fun letters(chars: String) = chars.map { ch ->
+                      k(if (keyboardShift) ch.uppercaseChar().toString() else ch.toString(), KeyEvent.KEYCODE_A + (ch - 'a'))
+                  }
+                  fun numberKeys(): List<DeskKey> = (1..10).map { i ->
+                      val digit = i % 10
+                      val plain = digit.toString()
+                      val shifted = "!@#$%^&*()"[i - 1].toString()
+                      k(if (keyboardShift) shifted else plain, KeyEvent.KEYCODE_0 + digit)
+                  }
+                  fun symbol(plain: String, shifted: String, code: Int) = k(if (keyboardShift) shifted else plain, code)
+                  val top = if (keyboardFn) (1..12).map { k("F$it", KeyEvent.KEYCODE_F1 + it - 1) } else listOf(k("Esc", KeyEvent.KEYCODE_ESCAPE)) + numberKeys() + k("⌫", KeyEvent.KEYCODE_DEL, 1.3f)
+                  val row2 = if (keyboardFn) listOf(k("Esc", KeyEvent.KEYCODE_ESCAPE), k("Home", KeyEvent.KEYCODE_MOVE_HOME), k("End", KeyEvent.KEYCODE_MOVE_END), k("PgUp", KeyEvent.KEYCODE_PAGE_UP), k("PgDn", KeyEvent.KEYCODE_PAGE_DOWN), k("Ins", KeyEvent.KEYCODE_INSERT), k("Del", KeyEvent.KEYCODE_FORWARD_DEL)) else listOf(k("Tab", KeyEvent.KEYCODE_TAB, 1.25f)) + letters("qwertyuiop") + symbol("[", "{", KeyEvent.KEYCODE_LEFT_BRACKET) + symbol("]", "}", KeyEvent.KEYCODE_RIGHT_BRACKET)
+                  val row3 = if (keyboardFn) listOf(symbol("`", "~", KeyEvent.KEYCODE_GRAVE), symbol("-", "_", KeyEvent.KEYCODE_MINUS), symbol("=", "+", KeyEvent.KEYCODE_EQUALS), symbol("[", "{", KeyEvent.KEYCODE_LEFT_BRACKET), symbol("]", "}", KeyEvent.KEYCODE_RIGHT_BRACKET), symbol(";", ":", KeyEvent.KEYCODE_SEMICOLON), symbol("'", "\"", KeyEvent.KEYCODE_APOSTROPHE), symbol("\\", "|", KeyEvent.KEYCODE_BACKSLASH)) else listOf(k("Ctrl", -2, 1.4f)) + letters("asdfghjkl") + symbol(";", ":", KeyEvent.KEYCODE_SEMICOLON) + k("Enter", KeyEvent.KEYCODE_ENTER, 1.5f)
+                  val row4 = listOf(k("Shift", -1, 1.5f)) + letters("zxcvbnm") + listOf(symbol(",", "<", KeyEvent.KEYCODE_COMMA), symbol(".", ">", KeyEvent.KEYCODE_PERIOD), symbol("/", "?", KeyEvent.KEYCODE_SLASH), k("↑", KeyEvent.KEYCODE_DPAD_UP))
+                  val row5 = listOf(k("Fn / #", -4, 1.5f), k("Alt", -3), k("Ctrl", -2), k("Space", KeyEvent.KEYCODE_SPACE, 4f), k("←", KeyEvent.KEYCODE_DPAD_LEFT), k("↓", KeyEvent.KEYCODE_DPAD_DOWN), k("→", KeyEvent.KEYCODE_DPAD_RIGHT), k("Size", -5, 1.2f), k("Hide", -6, 1.2f))
+                  for (keys in listOf(top, row2, row3, row4, row5)) {
+                      val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                      desktopKeyboard.addView(row, LinearLayout.LayoutParams(MATCH, 0, 1f))
+                      for (key in keys) {
+                          val selected = when (key.code) {
+                              -1 -> keyboardShift
+                              -2 -> keyboardCtrl
+                              -3 -> keyboardAlt
+                              -4 -> keyboardFn
+                              else -> false
+                          }
+                          val button = TextView(this).apply {
+                              text = key.label
+                              contentDescription = key.label
+                              gravity = Gravity.CENTER
+                              textSize = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) 12f else 10f
+                              maxLines = 1
+                              setTextColor(Color.WHITE)
+                              isFocusable = false
+                              isFocusableInTouchMode = false
+                              background = GradientDrawable().apply {
+                                  cornerRadius = dp(4).toFloat()
+                                  setColor(if (selected) Color.rgb(47, 110, 175) else if (key.code < 0) Color.rgb(55, 67, 80) else Color.rgb(44, 51, 61))
+                              }
+                              setOnClickListener { pressDesktopKey(key) }
+                          }
+                          row.addView(button, LinearLayout.LayoutParams(0, MATCH, key.weight).apply { setMargins(dp(1), dp(1), dp(1), dp(1)) })
+                      }
+                  }
+              }
+
+              private fun pressDesktopKey(key: DeskKey) {
+                  when (key.code) {
+                      -1 -> keyboardShift = !keyboardShift
+                      -2 -> keyboardCtrl = !keyboardCtrl
+                      -3 -> keyboardAlt = !keyboardAlt
+                      -4 -> keyboardFn = !keyboardFn
+                      -5 -> {
+                          keyboardLarge = !keyboardLarge
+                          resizeDesktopKeyboard((desktopKeyboard.parent as View).height)
+                      }
+                      -6 -> {
+                          keyboardManual = false
+                          setDesktopKeyboard(false)
+                          return
+                      }
+                      else -> {
+                          val w = windows[DesktopState.focused] ?: return
+                          val modifiers = mutableListOf<Pair<Int, Int>>()
+                          if (keyboardShift || key.extraShift) modifiers.add(KeyEvent.KEYCODE_SHIFT_LEFT to (KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON))
+                          if (keyboardCtrl) modifiers.add(KeyEvent.KEYCODE_CTRL_LEFT to (KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON))
+                          if (keyboardAlt) modifiers.add(KeyEvent.KEYCODE_ALT_LEFT to (KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON))
+                          val now = android.os.SystemClock.uptimeMillis()
+                          var meta = 0
+                          fun emit(action: Int, code: Int) {
+                              w.input.key(KeyEvent(now, android.os.SystemClock.uptimeMillis(), action, code, 0, meta))
+                          }
+                          for ((code, mask) in modifiers) { meta = meta or mask; emit(KeyEvent.ACTION_DOWN, code) }
+                          emit(KeyEvent.ACTION_DOWN, key.code)
+                          emit(KeyEvent.ACTION_UP, key.code)
+                          for ((code, mask) in modifiers.asReversed()) { meta = meta and mask.inv(); emit(KeyEvent.ACTION_UP, code) }
+                          if (!keyboardShift && !keyboardCtrl && !keyboardAlt) return
+                          keyboardShift = false
+                          keyboardCtrl = false
+                          keyboardAlt = false
+                      }
+                  }
+                  renderDesktopKeyboard()
+              }
+
+          ''' + s[end:]
+          change('        val w = windows[DesktopState.focused]\n        if (w != null && menu?.isShowing != true && w.input.key(event)) return true', '''        if (keyboardShown && event.action == KeyEvent.ACTION_DOWN && event.device?.isVirtual == false &&
+                      event.device?.keyboardType == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                      keyboardManual = false
+                      setDesktopKeyboard(false)
+                  }
+                  val w = windows[DesktopState.focused]
+                  if (w != null && menu?.isShowing != true && w.input.key(event)) return true''')
+          # Prevent Gboard from opening through desktop content focus; the separate single-app mode is untouched.
+          p.write_text(s)
+          p = Path('app/src/main/kotlin/app/droidnative/display/desktop/DesktopWindowView.kt')
+          s = p.read_text()
+          change('override fun onCheckIsTextEditor() = true', 'override fun onCheckIsTextEditor() = false')
+          change('override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection =\n            input.createInputConnection(outAttrs)', 'override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? = null')
           p.write_text(s)
           p = Path('app/build.gradle.kts')
           s = p.read_text()
           old = 'applicationId = "app.droidnative"'
           assert s.count(old) == 1
-          s = s.replace(old, 'applicationId = "app.droidnative.fullscreen.v5"')
+          s = s.replace(old, 'applicationId = "app.droidnative.fullscreen.v6"')
           old = 'abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")'
           assert s.count(old) == 1
           p.write_text(s.replace(old, 'abiFilters += listOf("arm64-v8a")'))
@@ -75,7 +273,7 @@ jobs:
           p.write_text(s.replace('android:taskAffinity="app.droidnative.desktop"', 'android:taskAffinity="${applicationId}.desktop"'))
           p = Path('app/src/main/res/values/strings.xml')
           s = p.read_text()
-          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen V5<'))
+          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen V6<'))
           PY
           git diff --check
       - name: Set up Android SDK command-line tools
@@ -105,11 +303,11 @@ jobs:
       - name: Save APK and source patch
         run: |
           mkdir -p output
-          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen-V5.apk
+          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen-V6.apk
           git diff > output/fullscreen-source.patch
           git rev-parse HEAD > output/upstream-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: DroidNative-Fullscreen-V5
+          name: DroidNative-Fullscreen-V6
           path: output/
           if-no-files-found: error
