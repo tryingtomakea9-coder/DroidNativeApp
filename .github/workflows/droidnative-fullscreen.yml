@@ -1,4 +1,4 @@
-name: DroidNative Fullscreen APK
+name: DroidNative Fullscreen APK V5
 on:
   workflow_dispatch:
   push:
@@ -27,25 +27,46 @@ jobs:
               if s.count(old) != 1:
                   raise SystemExit('Upstream source changed: ' + old[:100])
               s = s.replace(old, new, 1)
-          change('        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)', '''        if (Build.VERSION.SDK_INT >= 30) {
-              window.setDecorFitsSystemWindows(false)
-              window.insetsController?.apply {
-                  systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                  hide(WindowInsets.Type.systemBars())
+          # Keep the original early window layout setup. Android 11 can crash
+          # if PhoneWindow.getInsetsController() is called before setContentView.
+          change('        buildViews()\n        DesktopState.host = this', '        buildViews()\n        applyImmersiveDesktop()\n        DesktopState.host = this')
+          change('    private fun buildViews() {', '''    @Suppress("DEPRECATION")
+              private fun applyImmersiveDesktop() {
+                  if (isFinishing || isDestroyed) return
+                  val decor = window.decorView
+                  decor.post {
+                      if (!isFinishing && !isDestroyed && decor.isAttachedToWindow && decor.hasWindowFocus()) {
+                          if (Build.VERSION.SDK_INT >= 30) {
+                              val controller = decor.windowInsetsController
+                              if (controller != null) {
+                                  controller.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                                  controller.hide(WindowInsets.Type.systemBars())
+                              } else {
+                                  decor.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                                      View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                                      View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                                      View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                              }
+                          } else {
+                              decor.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                                  View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                                  View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                                  View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          }
+                      }
+                  }
               }
-          }''')
-          change('View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION', '''View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-              View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-              View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY''')
+
+              private fun buildViews() {''')
           change('val i = insets.getInsets(WindowInsets.Type.systemBars() or\n                    WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())', 'val i = insets.getInsets(WindowInsets.Type.ime())')
-          change('        super.onResume()\n        reloadWallpaper()', '        super.onResume()\n        drawBehindSystemBars()\n        reloadWallpaper()')
-          change('        super.onWindowFocusChanged(hasFocus)\n        this.hasFocus', '        super.onWindowFocusChanged(hasFocus)\n        if (hasFocus) drawBehindSystemBars()\n        this.hasFocus')
+          change('        super.onResume()\n        reloadWallpaper()', '        super.onResume()\n        reloadWallpaper()\n        applyImmersiveDesktop()')
+          change('        super.onWindowFocusChanged(hasFocus)\n        this.hasFocus', '        super.onWindowFocusChanged(hasFocus)\n        if (hasFocus) applyImmersiveDesktop()\n        this.hasFocus')
           p.write_text(s)
           p = Path('app/build.gradle.kts')
           s = p.read_text()
           old = 'applicationId = "app.droidnative"'
           assert s.count(old) == 1
-          s = s.replace(old, 'applicationId = "app.droidnative.fullscreen"')
+          s = s.replace(old, 'applicationId = "app.droidnative.fullscreen.v5"')
           old = 'abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")'
           assert s.count(old) == 1
           p.write_text(s.replace(old, 'abiFilters += listOf("arm64-v8a")'))
@@ -54,7 +75,7 @@ jobs:
           p.write_text(s.replace('android:taskAffinity="app.droidnative.desktop"', 'android:taskAffinity="${applicationId}.desktop"'))
           p = Path('app/src/main/res/values/strings.xml')
           s = p.read_text()
-          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen<'))
+          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen V5<'))
           PY
           git diff --check
       - name: Set up Android SDK command-line tools
@@ -84,11 +105,11 @@ jobs:
       - name: Save APK and source patch
         run: |
           mkdir -p output
-          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen.apk
+          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen-V5.apk
           git diff > output/fullscreen-source.patch
           git rev-parse HEAD > output/upstream-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: DroidNative-Fullscreen
+          name: DroidNative-Fullscreen-V5
           path: output/
           if-no-files-found: error
