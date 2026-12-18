@@ -1,4 +1,4 @@
-name: DroidNative Fullscreen APK V6
+name: DroidNative Fullscreen APK V7
 on:
   workflow_dispatch:
   push:
@@ -253,6 +253,132 @@ jobs:
                   }
                   val w = windows[DesktopState.focused]
                   if (w != null && menu?.isShowing != true && w.input.key(event)) return true''')
+          # Desktop shortcut layer: keep all window and keyboard behavior from V6.
+          change('    private var keyboardShown = false', '''    private var keyboardShown = false
+              private lateinit var shortcutScroll: HorizontalScrollView
+              private lateinit var shortcutColumns: LinearLayout
+              private var appLoadGeneration = 0''')
+          change('        area.clipChildren = true', '''        area.clipChildren = true
+                  shortcutColumns = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.TOP
+                      setPadding(dp(6), dp(6), dp(6), dp(6))
+                  }
+                  shortcutScroll = HorizontalScrollView(this).apply {
+                      isHorizontalScrollBarEnabled = false
+                      isFillViewport = false
+                      isFocusable = false
+                      addView(shortcutColumns, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, MATCH))
+                  }
+                  area.addView(shortcutScroll, FrameLayout.LayoutParams(MATCH, MATCH))''')
+          change('            else if (b - t != ob - ot) area.post { fitWindows(full = false) }', '''            else if (b - t != ob - ot) area.post { fitWindows(full = false) }
+                      if (b - t != ob - ot || r - l != orr - ol)
+                          area.post { renderDesktopShortcuts() }''')
+          # Refresh the installed-app list when returning from Settings/Install.
+          # Remove the original onCreate load, leaving a single onResume load.
+          change('        loadApps()\n        // Every toplevel belongs', '        // Every toplevel belongs')
+          change('        reloadWallpaper()\n        applyImmersiveDesktop()', '        reloadWallpaper()\n        applyImmersiveDesktop()\n        loadApps()')
+          change('    private fun loadApps() {\n        Thread {', '    private fun loadApps() {\n        val generation = ++appLoadGeneration\n        Thread {')
+          change('            entries = list\n            val apps = LinuxApps(applicationContext)', '            val apps = LinuxApps(applicationContext)')
+          change('            runOnUiThread {\n                icons.putAll(loaded)', '''            runOnUiThread {
+                          if (isDestroyed || isFinishing || generation != appLoadGeneration) return@runOnUiThread
+                          entries = list
+                          icons.clear()
+                          icons.putAll(loaded)
+                          renderDesktopShortcuts()''')
+          change('        val apps = entries\n        if (apps.isEmpty()) {', '''        row("Desktop shortcuts…", null, R.drawable.ic_tab_settings) { chooseDesktopShortcuts() }
+                  val apps = entries
+                  if (apps.isEmpty()) {''')
+          change('    private fun launch(e: DesktopEntry) {', r'''    private fun pinnedDesktopIds(): Set<String> =
+                  getSharedPreferences("desktop_shortcuts", MODE_PRIVATE)
+                      .getStringSet("pinned_apps", emptySet())?.toSet() ?: emptySet()
+          
+              private fun saveDesktopIds(ids: Set<String>) {
+                  getSharedPreferences("desktop_shortcuts", MODE_PRIVATE).edit()
+                      .putStringSet("pinned_apps", ids.toSet()).apply()
+                  renderDesktopShortcuts()
+              }
+          
+              private fun chooseDesktopShortcuts() {
+                  val apps = entries.sortedBy { it.name.lowercase() }
+                  if (apps.isEmpty()) {
+                      Toast.makeText(this, "No applications found yet. Open Install or return to the desktop.", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val selected = pinnedDesktopIds()
+                  val checked = BooleanArray(apps.size) { apps[it].id in selected }
+                  android.app.AlertDialog.Builder(this)
+                      .setTitle("Desktop shortcuts")
+                      .setMultiChoiceItems(apps.map { it.name }.toTypedArray(), checked) { _, index, value ->
+                          checked[index] = value
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .setPositiveButton("Apply") { _, _ ->
+                          // Preserve entries not currently visible in the app list.
+                          val visibleIds = apps.map { it.id }.toSet()
+                          val keep = selected - visibleIds
+                          saveDesktopIds(keep + apps.filterIndexed { index, _ -> checked[index] }.map { it.id })
+                      }
+                      .show()
+              }
+          
+              private fun renderDesktopShortcuts() {
+                  if (!::shortcutColumns.isInitialized || !::area.isInitialized || isDestroyed) return
+                  val selected = pinnedDesktopIds()
+                  val apps = entries.filter { it.id in selected }.sortedBy { it.name.lowercase() }
+                  shortcutColumns.removeAllViews()
+                  val rows = ((area.height - dp(12)) / dp(88)).coerceAtLeast(1)
+                  for (group in apps.chunked(rows)) {
+                      val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                      shortcutColumns.addView(col, LinearLayout.LayoutParams(dp(94), ViewGroup.LayoutParams.WRAP_CONTENT))
+                      for (entry in group) {
+                          val tile = LinearLayout(this).apply {
+                              orientation = LinearLayout.VERTICAL
+                              gravity = Gravity.CENTER
+                              setPadding(dp(3), dp(3), dp(3), dp(3))
+                              contentDescription = "Open ${entry.name}"
+                              isFocusable = false
+                              background = GradientDrawable().apply {
+                                  setColor(0x30000000)
+                                  cornerRadius = dp(8).toFloat()
+                              }
+                              setOnClickListener { launch(entry) }
+                              setOnLongClickListener {
+                                  android.app.AlertDialog.Builder(this@DesktopActivity)
+                                      .setTitle(entry.name)
+                                      .setMessage("Remove this desktop shortcut? The application will stay installed.")
+                                      .setNegativeButton("Cancel", null)
+                                      .setPositiveButton("Remove") { _, _ ->
+                                          saveDesktopIds(pinnedDesktopIds() - entry.id)
+                                      }
+                                      .show()
+                                  true
+                              }
+                          }
+                          val icon = ImageView(this).apply {
+                              scaleType = ImageView.ScaleType.FIT_CENTER
+                              val bitmap = icons[entry.id]
+                              if (bitmap != null) setImageBitmap(bitmap) else setImageResource(R.drawable.ic_penguin)
+                          }
+                          tile.addView(icon, LinearLayout.LayoutParams(dp(38), dp(38)))
+                          tile.addView(TextView(this).apply {
+                              text = entry.name
+                              gravity = Gravity.CENTER
+                              textSize = 11f
+                              maxLines = 2
+                              ellipsize = TextUtils.TruncateAt.END
+                              setTextColor(Color.WHITE)
+                              setShadowLayer(3f, 0f, 1f, Color.BLACK)
+                              setPadding(0, dp(4), 0, 0)
+                          }, LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT))
+                          col.addView(tile, LinearLayout.LayoutParams(MATCH, dp(84)).apply {
+                              setMargins(dp(2), dp(2), dp(2), dp(2))
+                          })
+                      }
+                  }
+              }
+          
+              private fun launch(e: DesktopEntry) {''')
           # Prevent Gboard from opening through desktop content focus; the separate single-app mode is untouched.
           p.write_text(s)
           p = Path('app/src/main/kotlin/app/droidnative/display/desktop/DesktopWindowView.kt')
@@ -264,7 +390,7 @@ jobs:
           s = p.read_text()
           old = 'applicationId = "app.droidnative"'
           assert s.count(old) == 1
-          s = s.replace(old, 'applicationId = "app.droidnative.fullscreen.v6"')
+          s = s.replace(old, 'applicationId = "app.droidnative.fullscreen.v7"')
           old = 'abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")'
           assert s.count(old) == 1
           p.write_text(s.replace(old, 'abiFilters += listOf("arm64-v8a")'))
@@ -273,7 +399,7 @@ jobs:
           p.write_text(s.replace('android:taskAffinity="app.droidnative.desktop"', 'android:taskAffinity="${applicationId}.desktop"'))
           p = Path('app/src/main/res/values/strings.xml')
           s = p.read_text()
-          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen V6<'))
+          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen V7<'))
           PY
           git diff --check
       - name: Set up Android SDK command-line tools
@@ -303,11 +429,11 @@ jobs:
       - name: Save APK and source patch
         run: |
           mkdir -p output
-          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen-V6.apk
+          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen-V7.apk
           git diff > output/fullscreen-source.patch
           git rev-parse HEAD > output/upstream-commit.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: DroidNative-Fullscreen-V6
+          name: DroidNative-Fullscreen-V7
           path: output/
           if-no-files-found: error
