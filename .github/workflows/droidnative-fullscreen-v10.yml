@@ -1,0 +1,1421 @@
+name: DroidNative Fullscreen APK V10
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/droidnative-fullscreen-v10.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Apply V10 snap, battery and experimental mouse DnD
+        shell: bash
+        run: |
+          cat > /tmp/droidnative-v10.patch <<'DN_V10_PATCH'
+          diff --git a/app/src/main/cpp/compositor/data_device.c b/app/src/main/cpp/compositor/data_device.c
+          index bc27802..b007d84 100644
+          --- a/app/src/main/cpp/compositor/data_device.c
+          +++ b/app/src/main/cpp/compositor/data_device.c
+          @@ -1,14 +1,44 @@
+           /*
+          - * wl_data_device_manager stub. Toolkits expect the global to exist; clipboard
+          - * and drag and drop are not implemented yet (offers are never sent).
+          + * Pointer-driven Wayland drag and drop. File URI lists are transferred by
+          + * passing the target's pipe to the source, not by the host reading files.
+          + * This first implementation negotiates COPY only; it never requests MOVE.
+          + * Clipboard selection is intentionally unchanged.
+            */
+          +#define _GNU_SOURCE
+           #include <stdlib.h>
+          +#include <string.h>
+           #include <unistd.h>
+           #include <wayland-server-protocol.h>
+          -
+           #include "dnc_private.h"
+           
+           #define DDM_VERSION 3
+          +#define COPY WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+          +#define ACTION_MASK (COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE | WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK)
+          +
+          +struct dnd_mime {
+          +    struct wl_list link;
+          +    char *type;
+          +};
+          +struct dnd_source {
+          +    struct dnc_server *srv;
+          +    struct wl_resource *resource;
+          +    struct wl_list mimes, offers;
+          +    uint32_t actions;
+          +    bool used, actions_set;
+          +};
+          +struct dnd_offer {
+          +    struct wl_resource *resource;
+          +    struct dnd_source *source;
+          +    struct wl_list link;
+          +    bool valid, accepted, dropped, finished;
+          +    uint32_t action;
+          +};
+          +struct dnc_drag {
+          +    struct dnd_source *source;
+          +    struct dnc_surface *origin, *target;
+          +    struct wl_resource *device;
+          +    struct dnd_offer *offer;
+          +};
+           
+           static void destroy_req(struct wl_client *c, struct wl_resource *r)
+           {
+          @@ -16,29 +46,224 @@ static void destroy_req(struct wl_client *c, struct wl_resource *r)
+               wl_resource_destroy(r);
+           }
+           
+          +static bool has_mime(struct dnd_source *s, const char *mime)
+          +{
+          +    struct dnd_mime *m;
+          +    if (!s || !mime) return false;
+          +    wl_list_for_each(m, &s->mimes, link)
+          +        if (!strcmp(m->type, mime)) return true;
+          +    return false;
+          +}
+          +
+          +static void clear_target(struct dnc_drag *d, bool leave)
+          +{
+          +    if (leave && d->device)
+          +        wl_data_device_send_leave(d->device);
+          +    if (d->offer) d->offer->valid = false;
+          +    d->target = NULL;
+          +    d->device = NULL;
+          +    d->offer = NULL;
+          +}
+          +
+          +static void drag_cancel(struct dnc_server *srv, bool notify)
+          +{
+          +    struct dnc_drag *d = srv->drag;
+          +    if (!d) return;
+          +    srv->drag = NULL;
+          +    clear_target(d, true);
+          +    if (notify && d->source) wl_data_source_send_cancelled(d->source->resource);
+          +    free(d);
+          +}
+          +
+          +static void source_destroyed(struct wl_resource *r)
+          +{
+          +    struct dnd_source *s = wl_resource_get_user_data(r);
+          +    if (s->srv->drag && s->srv->drag->source == s)
+          +        drag_cancel(s->srv, false);
+          +    struct dnd_offer *o, *ot;
+          +    wl_list_for_each_safe(o, ot, &s->offers, link) {
+          +        o->source = NULL;
+          +        o->valid = false;
+          +        wl_list_remove(&o->link);
+          +        wl_list_init(&o->link);
+          +    }
+          +    struct dnd_mime *m, *mt;
+          +    wl_list_for_each_safe(m, mt, &s->mimes, link) {
+          +        wl_list_remove(&m->link);
+          +        free(m->type);
+          +        free(m);
+          +    }
+          +    free(s);
+          +}
+          +
+           static void source_offer(struct wl_client *c, struct wl_resource *r, const char *mime)
+           {
+          -    (void)c; (void)r; (void)mime;
+          +    struct dnd_source *s = wl_resource_get_user_data(r);
+          +    if (s->used || has_mime(s, mime)) return;
+          +    struct dnd_mime *m = calloc(1, sizeof(*m));
+          +    if (m) m->type = strdup(mime);
+          +    if (!m || !m->type) { free(m); wl_client_post_no_memory(c); return; }
+          +    wl_list_insert(s->mimes.prev, &m->link);
+           }
+           
+           static void source_set_actions(struct wl_client *c, struct wl_resource *r, uint32_t a)
+           {
+          -    (void)c; (void)r; (void)a;
+          +    (void)c;
+          +    struct dnd_source *s = wl_resource_get_user_data(r);
+          +    if (a & ~ACTION_MASK) {
+          +        wl_resource_post_error(r, WL_DATA_SOURCE_ERROR_INVALID_ACTION_MASK, "Invalid action mask");
+          +        return;
+          +    }
+          +    if (s->used || s->actions_set) {
+          +        wl_resource_post_error(r, WL_DATA_SOURCE_ERROR_INVALID_SOURCE, "Source already used");
+          +        return;
+          +    }
+          +    s->actions = a;
+          +    s->actions_set = true;
+           }
+           
+           static const struct wl_data_source_interface source_impl = {
+          -    .offer = source_offer,
+          -    .destroy = destroy_req,
+          -    .set_actions = source_set_actions,
+          +    .offer = source_offer, .destroy = destroy_req, .set_actions = source_set_actions,
+           };
+           
+          +static void offer_destroyed(struct wl_resource *r)
+          +{
+          +    struct dnd_offer *o = wl_resource_get_user_data(r);
+          +    struct dnd_source *s = o->source;
+          +    if (s) {
+          +        struct dnc_drag *d = s->srv->drag;
+          +        if (d && d->offer == o) {
+          +            d->offer = NULL;
+          +            d->target = NULL;
+          +            d->device = NULL;
+          +            wl_data_source_send_target(s->resource, NULL);
+          +        } else if (o->dropped && !o->finished) {
+          +            if (wl_resource_get_version(r) >= 3)
+          +                wl_data_source_send_cancelled(s->resource);
+          +            else if (wl_resource_get_version(s->resource) >= 3)
+          +                wl_data_source_send_dnd_finished(s->resource);
+          +        }
+          +    }
+          +    wl_list_remove(&o->link);
+          +    free(o);
+          +}
+          +
+          +static void offer_accept(struct wl_client *c, struct wl_resource *r, uint32_t serial, const char *mime)
+          +{
+          +    (void)c; (void)serial;
+          +    struct dnd_offer *o = wl_resource_get_user_data(r);
+          +    if (!o->valid || !o->source || o->finished) return;
+          +    o->accepted = has_mime(o->source, mime);
+          +    wl_data_source_send_target(o->source->resource, o->accepted ? mime : NULL);
+          +}
+          +
+          +static void offer_receive(struct wl_client *c, struct wl_resource *r, const char *mime, int32_t fd)
+          +{
+          +    (void)c;
+          +    struct dnd_offer *o = wl_resource_get_user_data(r);
+          +    if (o->valid && !o->finished && has_mime(o->source, mime))
+          +        wl_data_source_send_send(o->source->resource, mime, fd);
+          +    close(fd);
+          +}
+          +
+          +static void offer_finish(struct wl_client *c, struct wl_resource *r)
+          +{
+          +    (void)c;
+          +    struct dnd_offer *o = wl_resource_get_user_data(r);
+          +    if (!o->valid || !o->source || !o->dropped || o->finished || !o->accepted || !o->action) return;
+          +    o->finished = true;
+          +    o->valid = false;
+          +    if (wl_resource_get_version(o->source->resource) >= 3)
+          +        wl_data_source_send_dnd_finished(o->source->resource);
+          +}
+          +
+          +static void choose_action(struct dnd_offer *o, uint32_t actions)
+          +{
+          +    if (!o->valid || !o->source || o->dropped) return;
+          +    uint32_t action = o->source->actions & actions & COPY;
+          +    if (action == o->action && action == 0) return;
+          +    o->action = action;
+          +    if (wl_resource_get_version(o->resource) >= 3)
+          +        wl_data_offer_send_action(o->resource, action);
+          +    if (wl_resource_get_version(o->source->resource) >= 3)
+          +        wl_data_source_send_action(o->source->resource, action);
+          +}
+          +
+          +static void offer_set_actions(struct wl_client *c, struct wl_resource *r, uint32_t a, uint32_t preferred)
+          +{
+          +    (void)c;
+          +    struct dnd_offer *o = wl_resource_get_user_data(r);
+          +    if (a & ~ACTION_MASK) {
+          +        wl_resource_post_error(r, WL_DATA_OFFER_ERROR_INVALID_ACTION_MASK, "Invalid action mask");
+          +        return;
+          +    }
+          +    if (preferred && ((preferred & (preferred - 1)) || !(preferred & a))) {
+          +        wl_resource_post_error(r, WL_DATA_OFFER_ERROR_INVALID_ACTION, "Invalid preferred action");
+          +        return;
+          +    }
+          +    choose_action(o, a);
+          +}
+          +
+          +static const struct wl_data_offer_interface offer_impl = {
+          +    .accept = offer_accept, .receive = offer_receive, .destroy = destroy_req,
+          +    .finish = offer_finish, .set_actions = offer_set_actions,
+          +};
+          +
+          +static struct dnd_offer *make_offer(struct dnd_source *s, struct wl_resource *device)
+          +{
+          +    struct wl_client *client = wl_resource_get_client(device);
+          +    struct dnd_offer *o = calloc(1, sizeof(*o));
+          +    if (!o) { wl_client_post_no_memory(client); return NULL; }
+          +    struct wl_resource *r = wl_resource_create(client, &wl_data_offer_interface,
+          +                                               wl_resource_get_version(device), 0);
+          +    if (!r) { free(o); wl_client_post_no_memory(client); return NULL; }
+          +    o->resource = r;
+          +    o->source = s;
+          +    o->valid = true;
+          +    wl_list_insert(&s->offers, &o->link);
+          +    wl_resource_set_implementation(r, &offer_impl, o, offer_destroyed);
+          +    wl_data_device_send_data_offer(device, r);
+          +    struct dnd_mime *m;
+          +    wl_list_for_each(m, &s->mimes, link)
+          +        wl_data_offer_send_offer(r, m->type);
+          +    if (wl_resource_get_version(r) >= 3)
+          +        wl_data_offer_send_source_actions(r, s->actions & COPY);
+          +    else
+          +        choose_action(o, COPY);
+          +    return o;
+          +}
+          +
+           static void device_start_drag(struct wl_client *c, struct wl_resource *r,
+                                         struct wl_resource *source, struct wl_resource *origin,
+                                         struct wl_resource *icon, uint32_t serial)
+           {
+          -    (void)c; (void)r; (void)origin; (void)icon; (void)serial;
+          -    if (source)
+          +    struct dnc_server *srv = wl_resource_get_user_data(r);
+          +    struct dnd_source *s = source ? wl_resource_get_user_data(source) : NULL;
+          +    struct dnc_surface *surface = dnc_surface_from_resource(origin);
+          +    struct dnc_surface *drag_icon = dnc_surface_from_resource(icon);
+          +    if (!s) return; // internal drags without data source are not handled
+          +    if (s->used) return;
+          +    if (srv->drag || !surface || !srv->seat.pointer_primary_down ||
+          +        srv->seat.pointer_press_serial != serial || srv->seat.pointer_focus != surface ||
+          +        wl_resource_get_client(origin) != c || !(s->actions & COPY)) {
+                   wl_data_source_send_cancelled(source);
+          +        return;
+          +    }
+          +    if (drag_icon) {
+          +        if (drag_icon->role != DNC_ROLE_NONE && drag_icon->role != DNC_ROLE_CURSOR) {
+          +            wl_resource_post_error(r, WL_DATA_DEVICE_ERROR_ROLE, "Invalid drag icon role");
+          +            return;
+          +        }
+          +        drag_icon->role = DNC_ROLE_CURSOR; // like the existing undrawn cursor surface
+          +    }
+          +    struct dnc_drag *d = calloc(1, sizeof(*d));
+          +    if (!d) { wl_client_post_no_memory(c); return; }
+          +    s->used = true;
+          +    d->source = s;
+          +    d->origin = surface;
+          +    srv->drag = d;
+          +    // Suppress normal pointer events while data-device motion is active.
+          +    dnc_seat_pointer_focus_surface(srv, NULL);
+           }
+           
+           static void device_set_selection(struct wl_client *c, struct wl_resource *r,
+          @@ -48,53 +273,117 @@ static void device_set_selection(struct wl_client *c, struct wl_resource *r,
+           }
+           
+           static const struct wl_data_device_interface device_impl = {
+          -    .start_drag = device_start_drag,
+          -    .set_selection = device_set_selection,
+          -    .release = destroy_req,
+          +    .start_drag = device_start_drag, .set_selection = device_set_selection, .release = destroy_req,
+           };
+           
+          +static void device_destroyed(struct wl_resource *r)
+          +{
+          +    struct dnc_server *srv = wl_resource_get_user_data(r);
+          +    if (srv->drag && srv->drag->device == r) clear_target(srv->drag, false);
+          +    wl_list_remove(wl_resource_get_link(r));
+          +}
+          +
+           static void manager_create_source(struct wl_client *c, struct wl_resource *r, uint32_t id)
+           {
+          +    struct dnd_source *s = calloc(1, sizeof(*s));
+          +    if (!s) { wl_client_post_no_memory(c); return; }
+               struct wl_resource *res = wl_resource_create(c, &wl_data_source_interface,
+                                                            wl_resource_get_version(r), id);
+          -    if (!res) {
+          -        wl_client_post_no_memory(c);
+          -        return;
+          -    }
+          -    wl_resource_set_implementation(res, &source_impl, NULL, NULL);
+          +    if (!res) { free(s); wl_client_post_no_memory(c); return; }
+          +    s->srv = wl_resource_get_user_data(r);
+          +    s->resource = res;
+          +    s->actions = COPY;
+          +    wl_list_init(&s->mimes);
+          +    wl_list_init(&s->offers);
+          +    wl_resource_set_implementation(res, &source_impl, s, source_destroyed);
+           }
+           
+           static void manager_get_device(struct wl_client *c, struct wl_resource *r, uint32_t id,
+                                          struct wl_resource *seat)
+           {
+               (void)seat;
+          +    struct dnc_server *srv = wl_resource_get_user_data(r);
+               struct wl_resource *res = wl_resource_create(c, &wl_data_device_interface,
+                                                            wl_resource_get_version(r), id);
+          -    if (!res) {
+          -        wl_client_post_no_memory(c);
+          -        return;
+          -    }
+          -    wl_resource_set_implementation(res, &device_impl, NULL, NULL);
+          +    if (!res) { wl_client_post_no_memory(c); return; }
+          +    wl_resource_set_implementation(res, &device_impl, srv, device_destroyed);
+          +    wl_list_insert(&srv->data_devices, wl_resource_get_link(res));
+           }
+           
+           static const struct wl_data_device_manager_interface manager_impl = {
+          -    .create_data_source = manager_create_source,
+          -    .get_data_device = manager_get_device,
+          +    .create_data_source = manager_create_source, .get_data_device = manager_get_device,
+           };
+           
+           static void bind_manager(struct wl_client *c, void *data, uint32_t version, uint32_t id)
+           {
+               struct wl_resource *r = wl_resource_create(c, &wl_data_device_manager_interface,
+                                                          (int)version, id);
+          -    if (!r) {
+          -        wl_client_post_no_memory(c);
+          -        return;
+          -    }
+          +    if (!r) { wl_client_post_no_memory(c); return; }
+               wl_resource_set_implementation(r, &manager_impl, data, NULL);
+           }
+           
+           bool dnc_data_device_init(struct dnc_server *srv)
+           {
+          +    wl_list_init(&srv->data_devices);
+               return wl_global_create(srv->display, &wl_data_device_manager_interface,
+                                       DDM_VERSION, srv, bind_manager) != NULL;
+           }
+          +
+          +bool dnc_data_drag_motion(struct dnc_server *srv, struct dnc_surface *surface,
+          +                          double sx, double sy, uint32_t time)
+          +{
+          +    struct dnc_drag *d = srv->drag;
+          +    if (!d) return false;
+          +    if (surface != d->target) {
+          +        clear_target(d, true);
+          +        wl_data_source_send_target(d->source->resource, NULL);
+          +        if (wl_resource_get_version(d->source->resource) >= 3)
+          +            wl_data_source_send_action(d->source->resource, 0);
+          +        if (surface) {
+          +            struct wl_resource *device;
+          +            struct wl_client *client = wl_resource_get_client(surface->resource);
+          +            wl_resource_for_each(device, &srv->data_devices) {
+          +                if (wl_resource_get_client(device) != client) continue;
+          +                struct dnd_offer *o = make_offer(d->source, device);
+          +                if (!o) break;
+          +                d->device = device;
+          +                d->target = surface;
+          +                d->offer = o;
+          +                wl_data_device_send_enter(device, wl_display_next_serial(srv->display),
+          +                    surface->resource, wl_fixed_from_double(sx), wl_fixed_from_double(sy), o->resource);
+          +                break;
+          +            }
+          +        }
+          +    }
+          +    if (d->device)
+          +        wl_data_device_send_motion(d->device, time, wl_fixed_from_double(sx), wl_fixed_from_double(sy));
+          +    return true;
+          +}
+          +
+          +bool dnc_data_drag_drop(struct dnc_server *srv)
+          +{
+          +    struct dnc_drag *d = srv->drag;
+          +    if (!d) return false;
+          +    struct dnd_offer *o = d->offer;
+          +    if (!d->device || !o || !o->valid || !o->action ||
+          +        (!o->accepted && wl_resource_get_version(o->resource) >= 3)) {
+          +        drag_cancel(srv, true);
+          +        return true;
+          +    }
+          +    o->dropped = true;
+          +    if (wl_resource_get_version(d->source->resource) >= 3)
+          +        wl_data_source_send_dnd_drop_performed(d->source->resource);
+          +    wl_data_device_send_drop(d->device);
+          +    srv->drag = NULL;
+          +    free(d);
+          +    // Offer remains valid after drop so the destination can read and finish.
+          +    return true;
+          +}
+          +
+          +void dnc_data_drag_surface_destroyed(struct dnc_server *srv, struct dnc_surface *surface)
+          +{
+          +    struct dnc_drag *d = srv->drag;
+          +    if (!d) return;
+          +    if (d->origin == surface) drag_cancel(srv, true);
+          +    else if (d->target == surface) clear_target(d, true);
+          +}
+          diff --git a/app/src/main/cpp/compositor/dnc_private.h b/app/src/main/cpp/compositor/dnc_private.h
+          index 21f4421..0a9218a 100644
+          --- a/app/src/main/cpp/compositor/dnc_private.h
+          +++ b/app/src/main/cpp/compositor/dnc_private.h
+          @@ -197,6 +197,9 @@ struct dnc_seat_state {
+               struct wl_listener keyboard_focus_destroy;
+               double pointer_sx, pointer_sy;       // surface-local, logical
+               uint32_t buttons_down;
+          +    uint32_t pointer_press_serial;
+          +    struct dnc_toplevel *pointer_grab_toplevel;
+          +    bool pointer_primary_down;
+               struct dnc_surface *touch_focus[16];
+               uint32_t mods_depressed, mods_locked;
+               int keymap_fd;
+          @@ -220,6 +223,8 @@ struct dnc_server {
+               uint32_t next_toplevel_id;
+           
+               struct dnc_seat_state seat;
+          +    struct wl_list data_devices;
+          +    struct dnc_drag *drag;
+           
+               struct wl_list text_inputs;          // text_input.link
+               struct wl_list constraints;          // pointer constraints (constraints.c)
+          @@ -265,6 +270,10 @@ bool dnc_seat_init(struct dnc_server *srv);
+           void dnc_seat_finish(struct dnc_server *srv);
+           bool dnc_output_init(struct dnc_server *srv);
+           bool dnc_data_device_init(struct dnc_server *srv);
+          +bool dnc_data_drag_motion(struct dnc_server *srv, struct dnc_surface *surface,
+          +                          double sx, double sy, uint32_t time);
+          +bool dnc_data_drag_drop(struct dnc_server *srv);
+          +void dnc_data_drag_surface_destroyed(struct dnc_server *srv, struct dnc_surface *surface);
+           bool dnc_decoration_init(struct dnc_server *srv);
+           void dnc_decoration_set_server(struct dnc_server *srv, bool server);
+           bool dnc_viewporter_init(struct dnc_server *srv);
+          diff --git a/app/src/main/cpp/compositor/seat.c b/app/src/main/cpp/compositor/seat.c
+          index 48437ab..d8d4fb3 100644
+          --- a/app/src/main/cpp/compositor/seat.c
+          +++ b/app/src/main/cpp/compositor/seat.c
+          @@ -166,6 +166,7 @@ static void focus_destroyed_keyboard(struct wl_listener *l, void *data)
+           void dnc_seat_surface_destroyed(struct dnc_server *srv, struct dnc_surface *s)
+           {
+               struct dnc_seat_state *seat = &srv->seat;
+          +    dnc_data_drag_surface_destroyed(srv, s);
+               for (size_t i = 0; i < DNC_ARRAY_LEN(seat->touch_focus); i++) {
+                   if (seat->touch_focus[i] == s)
+                       seat->touch_focus[i] = NULL;
+          @@ -235,7 +236,12 @@ void dnc_seat_pointer_motion(struct dnc_server *srv, struct dnc_toplevel *tl,
+               double old_sx = seat->pointer_sx, old_sy = seat->pointer_sy;
+               struct dnc_surface *old_focus = seat->pointer_focus;
+               struct hit hit = { 0 };
+          -    hit_toplevel(srv, tl, x, y, &hit);
+          +    bool inside = hit_toplevel(srv, tl, x, y, &hit);
+          +    if (dnc_data_drag_motion(srv, inside ? hit.surface : NULL, hit.sx, hit.sy, time))
+          +        return;
+          +    // Before a client starts DnD, keep the ordinary implicit grab on its origin.
+          +    if (seat->buttons_down && seat->pointer_grab_toplevel && tl != seat->pointer_grab_toplevel)
+          +        return;
+           
+               // Implicit grab: while a button is held the focus does not change
+               if (seat->buttons_down && seat->pointer_focus) {
+          @@ -265,6 +271,7 @@ void dnc_seat_pointer_button(struct dnc_server *srv, struct dnc_toplevel *tl,
+           {
+               struct dnc_seat_state *seat = &srv->seat;
+               if (pressed) {
+          +        if (!seat->buttons_down) seat->pointer_grab_toplevel = tl;
+                   // A press outside the open popups dismisses them
+                   if (!wl_list_empty(&tl->popups) &&
+                       (!seat->pointer_focus || !surface_in_popup(tl, seat->pointer_focus)))
+          @@ -273,10 +280,19 @@ void dnc_seat_pointer_button(struct dnc_server *srv, struct dnc_toplevel *tl,
+                   dnc_seat_keyboard_focus(srv, tl);
+               } else if (seat->buttons_down > 0) {
+                   seat->buttons_down--;
+          +        if (!seat->buttons_down) seat->pointer_grab_toplevel = NULL;
+          +    }
+          +    if (button == BTN_LEFT && !pressed) {
+          +        seat->pointer_primary_down = false;
+          +        if (dnc_data_drag_drop(srv)) return;
+               }
+               if (!seat->pointer_focus)
+                   return;
+               uint32_t serial = wl_display_next_serial(srv->display);
+          +    if (button == BTN_LEFT && pressed) {
+          +        seat->pointer_primary_down = true;
+          +        seat->pointer_press_serial = serial;
+          +    }
+               struct wl_resource *res;
+               for_each_client_resource(res, &seat->pointers, surface_client(seat->pointer_focus)) {
+                   wl_pointer_send_button(res, serial, time, button,
+          diff --git a/app/src/main/kotlin/app/droidnative/display/ToplevelInput.kt b/app/src/main/kotlin/app/droidnative/display/ToplevelInput.kt
+          index b40484f..488ed6a 100644
+          --- a/app/src/main/kotlin/app/droidnative/display/ToplevelInput.kt
+          +++ b/app/src/main/kotlin/app/droidnative/display/ToplevelInput.kt
+          @@ -101,8 +101,19 @@ class ToplevelInput(
+                   return true
+               }
+           
+          -    private fun sendButtons(event: MotionEvent, t: Int) {
+          -        val buttons = event.buttonState
+          +    // A desktop mouse grab belongs to this input until release, even when
+          +    // motion is hit-tested against a different Linux toplevel.
+          +    fun desktopMouse(event: MotionEvent, targetId: Int, x: Float, y: Float) {
+          +        val t = event.eventTime.toInt()
+          +        compositor.pointerMotion(targetId, x, y, t)
+          +        val buttons = if (event.actionMasked == MotionEvent.ACTION_CANCEL ||
+          +            event.actionMasked == MotionEvent.ACTION_UP) 0 else event.buttonState
+          +        sendButtonState(buttons, t)
+          +    }
+          +
+          +    private fun sendButtons(event: MotionEvent, t: Int) = sendButtonState(event.buttonState, t)
+          +
+          +    private fun sendButtonState(buttons: Int, t: Int) {
+                   val changed = buttons xor lastButtons
+                   for ((android, evdev) in BUTTONS) {
+                       if (changed and android != 0)
+          diff --git a/app/src/main/kotlin/app/droidnative/display/desktop/DesktopActivity.kt b/app/src/main/kotlin/app/droidnative/display/desktop/DesktopActivity.kt
+          index ad0f56f..f017fc4 100644
+          --- a/app/src/main/kotlin/app/droidnative/display/desktop/DesktopActivity.kt
+          +++ b/app/src/main/kotlin/app/droidnative/display/desktop/DesktopActivity.kt
+          @@ -57,6 +57,18 @@ class DesktopActivity : Activity(), Compositor.Listener {
+               private lateinit var tasks: LinearLayout
+               private lateinit var handle: ImageButton
+               private lateinit var outline: View
+          +    private lateinit var snapBar: LinearLayout
+          +    private lateinit var batteryLabel: TextView
+          +    private var batteryRegistered = false
+          +    private data class SnapChoice(val weights: List<Int>, val index: Int, val cell: View? = null)
+          +    private val snapChoices = ArrayList<SnapChoice>()
+          +    private var pendingSnap: SnapChoice? = null
+          +    private val batteryReceiver = object : android.content.BroadcastReceiver() {
+          +        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+          +            if (intent != null) updateBattery(intent)
+          +        }
+          +    }
+          +    private var desktopMouseOrigin: DesktopWindowView? = null
+               private var wallpaperStamp = -1L
+               private var hasFocus = false
+               private var keyboardShown = false
+          @@ -99,6 +111,10 @@ class DesktopActivity : Activity(), Compositor.Listener {
+               override fun onDestroy() {
+                   if (DesktopState.host === this) DesktopState.host = null
+                   compositor.removeListener(this)
+          +        if (batteryRegistered) {
+          +            unregisterReceiver(batteryReceiver)
+          +            batteryRegistered = false
+          +        }
+                   menu?.dismiss()
+                   // The programs keep running; their surfaces detach with the views
+                   for (id in windows.keys) compositor.hosted.remove(id)
+          @@ -152,6 +168,9 @@ class DesktopActivity : Activity(), Compositor.Listener {
+                       visibility = View.GONE
+                   }
+                   area.addView(outline, FrameLayout.LayoutParams(1, 1))
+          +        snapBar = buildSnapBar()
+          +        area.addView(snapBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(58),
+          +            Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(6) })
+           
+                   handle = ImageButton(this).apply {
+                       setImageResource(R.drawable.ic_desk_expand)
+          @@ -207,11 +226,40 @@ class DesktopActivity : Activity(), Compositor.Listener {
+                       gravity = Gravity.CENTER
+                       setPadding(dp(6), 0, dp(6), 0)
+                   }
+          +        batteryLabel = TextView(this).apply {
+          +            text = "—%"
+          +            setTextColor(Color.WHITE)
+          +            textSize = 13f
+          +            gravity = Gravity.CENTER
+          +            setPadding(dp(6), 0, dp(6), 0)
+          +            isSingleLine = true
+          +        }
+          +        bar.addView(batteryLabel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, MATCH))
+          +        val filter = android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+          +        val initial = if (Build.VERSION.SDK_INT >= 33)
+          +            registerReceiver(batteryReceiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+          +        else registerReceiver(batteryReceiver, filter)
+          +        batteryRegistered = true
+          +        initial?.let { updateBattery(it) }
+                   bar.addView(clock, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, MATCH))
+                   bar.addView(barButton(R.drawable.ic_desk_collapse, R.string.desktop_collapse) { setTaskbarCollapsed(true) })
+                   return bar
+               }
+           
+          +    private fun updateBattery(intent: Intent) {
+          +        if (!::batteryLabel.isInitialized) return
+          +        val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+          +        val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
+          +        val status = intent.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
+          +        val charging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+          +            status == android.os.BatteryManager.BATTERY_STATUS_FULL
+          +        val percent = if (level >= 0 && scale > 0) (100f * level / scale).roundToInt().coerceIn(0, 100) else -1
+          +        batteryLabel.text = (if (charging) "⚡ " else "▰ ") + if (percent >= 0) "$percent%" else "—%"
+          +        batteryLabel.contentDescription = (if (charging) "Charging, " else "Battery, ") +
+          +            if (percent >= 0) "$percent percent" else "unknown"
+          +        batteryLabel.setTextColor(if (percent in 0..15 && !charging) 0xFFFFACAB.toInt() else Color.WHITE)
+          +    }
+          +
+               private fun barButton(icon: Int, label: Int, action: (View) -> Unit) = ImageButton(this).apply {
+                   setImageResource(icon)
+                   contentDescription = getString(label)
+          @@ -260,6 +308,7 @@ class DesktopActivity : Activity(), Compositor.Listener {
+           
+               private fun removeWindow(id: Int) {
+                   val w = windows.remove(id) ?: return
+          +        if (desktopMouseOrigin === w) desktopMouseOrigin = null
+                   area.removeView(w)
+                   compositor.hosted.remove(id)
+                   taskButtons.remove(id)?.let { tasks.removeView(it) }
+          @@ -324,6 +373,10 @@ class DesktopActivity : Activity(), Compositor.Listener {
+                   for (w in windows.values) {
+                       val s = w.state
+                       if (s.maximised) continue
+          +            if (s.snapWeights != null) {
+          +                applySnapGeometry(w)
+          +                continue
+          +            }
+                       if (full) {
+                           val resized = s.width > aw || s.height > ah
+                           s.width = s.width.coerceAtMost(aw)
+          @@ -382,6 +435,52 @@ class DesktopActivity : Activity(), Compositor.Listener {
+                   updateTaskButtons()
+               }
+           
+          +    // Android keeps a pressed mouse stream on its original TextureView.
+          +    // Hit-test the actual desktop under the hardware pointer for Wayland DnD.
+          +    fun routeDesktopMouse(window: DesktopWindowView, event: android.view.MotionEvent): Boolean {
+          +        if (!event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) return false
+          +        val action = event.actionMasked
+          +        if (action == android.view.MotionEvent.ACTION_SCROLL) return false
+          +        val primary = event.buttonState and android.view.MotionEvent.BUTTON_PRIMARY != 0
+          +        if (desktopMouseOrigin == null && primary &&
+          +            (action == android.view.MotionEvent.ACTION_DOWN || action == android.view.MotionEvent.ACTION_BUTTON_PRESS)) {
+          +            desktopMouseOrigin = window
+          +            focus(window)
+          +        }
+          +        val origin = desktopMouseOrigin ?: return false
+          +        if (origin.input.touch.locked) {
+          +            desktopMouseOrigin = null
+          +            return false
+          +        }
+          +        val rx = event.rawX
+          +        val ry = event.rawY
+          +        val loc = IntArray(2)
+          +        var target: DesktopWindowView? = null
+          +        var tx = -1f
+          +        var ty = -1f
+          +        for (id in DesktopState.windows.keys.reversed()) {
+          +            val candidate = windows[id] ?: continue
+          +            if (candidate.state.minimised || candidate.visibility != View.VISIBLE) continue
+          +            candidate.getLocationOnScreen(loc)
+          +            if (rx < loc[0] || rx >= loc[0] + candidate.width ||
+          +                ry < loc[1] || ry >= loc[1] + candidate.height) continue
+          +            candidate.content.getLocationOnScreen(loc)
+          +            val cx = rx - loc[0]; val cy = ry - loc[1]
+          +            if (cx >= 0 && cy >= 0 && cx < candidate.content.width && cy < candidate.content.height) {
+          +                target = candidate; tx = cx * candidate.renderScale; ty = cy * candidate.renderScale
+          +            }
+          +            break // a title bar/covered window must not drop through
+          +        }
+          +        val cancelled = action == android.view.MotionEvent.ACTION_CANCEL
+          +        if (cancelled || target == null) {
+          +            tx = -1f; ty = -1f
+          +        }
+          +        origin.input.desktopMouse(event, if (cancelled) origin.tid else target?.tid ?: origin.tid, tx, ty)
+          +        if (!primary || cancelled || action == android.view.MotionEvent.ACTION_UP)
+          +            desktopMouseOrigin = null
+          +        return true
+          +    }
+          +
+               fun minimise(w: DesktopWindowView) {
+                   w.state.minimised = true
+                   w.visibility = View.GONE
+          @@ -396,11 +495,137 @@ class DesktopActivity : Activity(), Compositor.Listener {
+               }
+           
+               fun beginMove(w: DesktopWindowView) {
+          -        // Dragging a maximised window restores it under the finger
+          -        if (w.state.maximised) {
+          -            w.state.maximised = false
+          +        // Restore a snapped or maximised window before starting a free drag.
+          +        val s = w.state
+          +        if (s.snapWeights != null) {
+          +            s.restoreBounds?.let { s.width = it[2]; s.height = it[3] }
+          +            s.snapWeights = null
+          +            s.restoreBounds = null
+                       applyGeometry(w)
+                   }
+          +        if (s.maximised) {
+          +            s.maximised = false
+          +            applyGeometry(w)
+          +        }
+          +    }
+          +
+          +    private fun snapBackground(selected: Boolean = false) = GradientDrawable().apply {
+          +        cornerRadius = dp(5).toFloat()
+          +        setColor(if (selected) 0xFF658CBE.toInt() else 0xFF35404D.toInt())
+          +        setStroke(dp(1), if (selected) 0xFFBBD7FF.toInt() else 0xFF596B7C.toInt())
+          +    }
+          +
+          +    private fun buildSnapBar(): LinearLayout = LinearLayout(this).apply {
+          +        orientation = LinearLayout.HORIZONTAL
+          +        gravity = Gravity.CENTER
+          +        setPadding(dp(7), dp(6), dp(7), dp(6))
+          +        background = GradientDrawable().apply {
+          +            cornerRadius = dp(12).toFloat()
+          +            setColor(0xF21B252F.toInt())
+          +            setStroke(dp(1), 0xFF657887.toInt())
+          +        }
+          +        elevation = dp(8).toFloat()
+          +        visibility = View.GONE
+          +        for (weights in listOf(listOf(1, 1), listOf(1, 1, 1), listOf(2, 1), listOf(1, 2))) {
+          +            val group = LinearLayout(this@DesktopActivity).apply {
+          +                orientation = LinearLayout.HORIZONTAL
+          +                setPadding(dp(3), dp(4), dp(3), dp(4))
+          +            }
+          +            addView(group, LinearLayout.LayoutParams(dp(76), MATCH).apply { marginEnd = dp(2) })
+          +            weights.forEachIndexed { i, weight ->
+          +                val cell = View(this@DesktopActivity).apply {
+          +                    background = snapBackground()
+          +                    contentDescription = "${weights.size} columns, position ${i + 1}"
+          +                }
+          +                group.addView(cell, LinearLayout.LayoutParams(0, MATCH, weight.toFloat()).apply {
+          +                    marginEnd = dp(2)
+          +                })
+          +                snapChoices.add(SnapChoice(weights, i, cell))
+          +            }
+          +        }
+          +    }
+          +
+          +    private fun snapBounds(choice: SnapChoice): IntArray {
+          +        val total = choice.weights.sum()
+          +        val left = area.width * choice.weights.take(choice.index).sum() / total
+          +        val right = area.width * choice.weights.take(choice.index + 1).sum() / total
+          +        return intArrayOf(left, 0, right - left, area.height)
+          +    }
+          +
+          +    private fun applySnapGeometry(w: DesktopWindowView) {
+          +        val s = w.state
+          +        val weights = s.snapWeights ?: return
+          +        val bounds = snapBounds(SnapChoice(weights, s.snapIndex))
+          +        if (bounds[2] <= 0 || bounds[3] <= 0) return
+          +        s.x = bounds[0]; s.y = bounds[1]
+          +        s.width = bounds[2]; s.height = bounds[3]
+          +        applyGeometry(w)
+          +    }
+          +
+          +    fun previewSnap(rawX: Float, rawY: Float) {
+          +        if (area.width <= 0 || area.height <= 0) return
+          +        val loc = IntArray(2)
+          +        area.getLocationOnScreen(loc)
+          +        val px = rawX - loc[0]
+          +        val py = rawY - loc[1]
+          +        val edge = dp(26)
+          +        val inside = px >= 0 && px <= area.width && py >= 0 && py <= area.height
+          +        if (inside && (px <= edge || px >= area.width - edge || py <= edge)) {
+          +            snapBar.visibility = View.VISIBLE
+          +            snapBar.bringToFront()
+          +        }
+          +        val hit = if (snapBar.visibility == View.VISIBLE) snapChoices.firstOrNull { choice ->
+          +            val cell = choice.cell ?: return@firstOrNull false
+          +            val screen = IntArray(2)
+          +            cell.getLocationOnScreen(screen)
+          +            rawX >= screen[0] && rawX < screen[0] + cell.width &&
+          +                rawY >= screen[1] && rawY < screen[1] + cell.height
+          +        } else null
+          +        pendingSnap = hit ?: when {
+          +            inside && px <= edge -> SnapChoice(listOf(1, 1), 0)
+          +            inside && px >= area.width - edge -> SnapChoice(listOf(1, 1), 1)
+          +            else -> null
+          +        }
+          +        for (choice in snapChoices) choice.cell?.background = snapBackground(choice == hit)
+          +        val choice = pendingSnap
+          +        if (choice == null) {
+          +            outline.visibility = View.GONE
+          +        } else {
+          +            val bounds = snapBounds(choice)
+          +            if (bounds[2] < dp(100)) {
+          +                pendingSnap = null
+          +                outline.visibility = View.GONE
+          +                return
+          +            }
+          +            outline.layoutParams = FrameLayout.LayoutParams(bounds[2], bounds[3])
+          +            outline.x = bounds[0].toFloat()
+          +            outline.y = bounds[1].toFloat()
+          +            outline.visibility = View.VISIBLE
+          +            outline.bringToFront()
+          +            snapBar.bringToFront()
+          +        }
+          +    }
+          +
+          +    fun finishMove(w: DesktopWindowView, cancel: Boolean = false) {
+          +        val choice = if (cancel) null else pendingSnap
+          +        pendingSnap = null
+          +        snapBar.visibility = View.GONE
+          +        outline.visibility = View.GONE
+          +        if (choice == null) return
+          +        val others = DesktopState.windows.keys.reversed().mapNotNull { windows[it] }
+          +            .filter { it !== w && !it.state.minimised }
+          +        val available = (choice.weights.indices).filter { it != choice.index }
+          +        val placements = listOf(w to choice.index) + others.zip(available)
+          +        for ((window, index) in placements) {
+          +            val s = window.state
+          +            if (s.snapWeights == null)
+          +                s.restoreBounds = intArrayOf(s.x, s.y, s.width, s.height)
+          +            s.maximised = false
+          +            s.snapWeights = choice.weights
+          +            s.snapIndex = index
+          +            applySnapGeometry(window)
+          +        }
+          +        focus(w)
+               }
+           
+               fun moveTo(w: DesktopWindowView, x: Float, y: Float) {
+          @@ -423,6 +648,8 @@ class DesktopActivity : Activity(), Compositor.Listener {
+           
+               fun resizeEnd(w: DesktopWindowView, dx: Float, dy: Float) {
+                   outline.visibility = View.GONE
+          +        w.state.snapWeights = null
+          +        w.state.restoreBounds = null
+                   w.state.width = newWidth(w, dx)
+                   w.state.height = newHeight(w, dy)
+                   applyGeometry(w)
+          diff --git a/app/src/main/kotlin/app/droidnative/display/desktop/DesktopMode.kt b/app/src/main/kotlin/app/droidnative/display/desktop/DesktopMode.kt
+          index 36b1ab6..b5186b7 100644
+          --- a/app/src/main/kotlin/app/droidnative/display/desktop/DesktopMode.kt
+          +++ b/app/src/main/kotlin/app/droidnative/display/desktop/DesktopMode.kt
+          @@ -80,6 +80,9 @@ object DesktopState {
+                   var height = 0
+                   var minimised = false
+                   var maximised = false
+          +        var snapWeights: List<Int>? = null
+          +        var snapIndex = 0
+          +        var restoreBounds: IntArray? = null
+                   var placed = false            // got a position (DesktopActivity.place)
+               }
+           
+          diff --git a/app/src/main/kotlin/app/droidnative/display/desktop/DesktopWindowView.kt b/app/src/main/kotlin/app/droidnative/display/desktop/DesktopWindowView.kt
+          index fac473f..a227d5a 100644
+          --- a/app/src/main/kotlin/app/droidnative/display/desktop/DesktopWindowView.kt
+          +++ b/app/src/main/kotlin/app/droidnative/display/desktop/DesktopWindowView.kt
+          @@ -190,6 +190,7 @@ class DesktopWindowView(
+                   override fun onCheckIsTextEditor() = true
+           
+                   override fun onTouchEvent(event: MotionEvent): Boolean {
+          +            if (desk.routeDesktopMouse(this@DesktopWindowView, event)) return true
+                       if (event.actionMasked == MotionEvent.ACTION_DOWN) desk.focus(this@DesktopWindowView)
+                       return input.onTouch(event)
+                   }
+          @@ -197,6 +198,7 @@ class DesktopWindowView(
+                   override fun onCapturedPointerEvent(event: MotionEvent) = input.onCapturedPointer(event)
+           
+                   override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+          +            if (desk.routeDesktopMouse(this@DesktopWindowView, event)) return true
+                       if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) desk.focus(this@DesktopWindowView)
+                       return input.onGenericMotion(event) || super.onGenericMotionEvent(event)
+                   }
+          @@ -307,10 +309,17 @@ class DesktopWindowView(
+                                   winX = x; winY = y
+                                   startX = e.rawX; startY = e.rawY
+                               }
+          -                    if (moving) desk.moveTo(this@DesktopWindowView, winX + dx, winY + dy)
+          +                    if (moving) {
+          +                        desk.moveTo(this@DesktopWindowView, winX + e.rawX - startX, winY + e.rawY - startY)
+          +                        desk.previewSnap(e.rawX, e.rawY)
+          +                    }
+                           }
+                           MotionEvent.ACTION_UP -> {
+          -                    if (!moving) {
+          +                    if (moving) {
+          +                        desk.previewSnap(e.rawX, e.rawY)
+          +                        desk.finishMove(this@DesktopWindowView)
+          +                        moving = false
+          +                    } else {
+                                   if (e.eventTime - lastTap < DOUBLE_TAP_MS) {
+                                       lastTap = 0L
+                                       desk.toggleMaximise(this@DesktopWindowView)
+          @@ -319,6 +328,10 @@ class DesktopWindowView(
+                                   }
+                               }
+                           }
+          +                MotionEvent.ACTION_CANCEL -> {
+          +                    if (moving) desk.finishMove(this@DesktopWindowView, cancel = true)
+          +                    moving = false
+          +                }
+                       }
+                       return true
+                   }
+          DN_V10_PATCH
+          git apply --check /tmp/droidnative-v10.patch
+          git apply /tmp/droidnative-v10.patch
+          git diff --check
+      - name: Patch fullscreen and separate package ID
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('app/src/main/kotlin/app/droidnative/display/desktop/DesktopActivity.kt')
+          s = p.read_text()
+          def change(old, new):
+              global s
+              if s.count(old) != 1:
+                  raise SystemExit('Upstream source changed: ' + old[:100])
+              s = s.replace(old, new, 1)
+          # Keep the original early window layout setup. Android 11 can crash
+          # if PhoneWindow.getInsetsController() is called before setContentView.
+          change('        buildViews()\n        DesktopState.host = this', '        buildViews()\n        applyImmersiveDesktop()\n        DesktopState.host = this')
+          change('    private fun buildViews() {', '''    @Suppress("DEPRECATION")
+              private fun applyImmersiveDesktop() {
+                  if (isFinishing || isDestroyed) return
+                  val decor = window.decorView
+                  decor.post {
+                      if (!isFinishing && !isDestroyed && decor.isAttachedToWindow && decor.hasWindowFocus()) {
+                          if (Build.VERSION.SDK_INT >= 30) {
+                              val controller = decor.windowInsetsController
+                              if (controller != null) {
+                                  controller.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                                  controller.hide(WindowInsets.Type.systemBars())
+                              } else {
+                                  decor.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                                      View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                                      View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                                      View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                              }
+                          } else {
+                              decor.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                                  View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                                  View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                                  View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          }
+                      }
+                  }
+              }
+
+              private fun buildViews() {''')
+          change('val i = insets.getInsets(WindowInsets.Type.systemBars() or\n                    WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())', 'val i = insets.getInsets(WindowInsets.Type.ime())')
+          change('        super.onResume()\n        reloadWallpaper()', '        super.onResume()\n        reloadWallpaper()\n        applyImmersiveDesktop()')
+          change('        super.onWindowFocusChanged(hasFocus)\n        this.hasFocus', '        super.onWindowFocusChanged(hasFocus)\n        if (hasFocus) applyImmersiveDesktop()\n        this.hasFocus')
+          # In-desktop keyboard: no Android IME is needed for desktop windows.
+          change('    private var keyboardShown = false', '''    private var keyboardShown = false
+              private lateinit var desktopKeyboard: LinearLayout
+              private var keyboardShift = false
+              private var keyboardCtrl = false
+              private var keyboardAlt = false
+              private var keyboardFn = false
+              private var keyboardManual = false
+              private var keyboardImeBottom = 0
+              private var keyboardImeRight = 0
+              private var keyboardLarge = false''')
+          change('        root.addView(column, FrameLayout.LayoutParams(MATCH, MATCH))', '''        desktopKeyboard = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.rgb(35, 40, 46))
+                      setPadding(dp(4), dp(3), dp(4), dp(4))
+                      visibility = View.GONE
+                  }
+                  column.addView(desktopKeyboard, LinearLayout.LayoutParams(MATCH, dp(180)))
+                  root.addView(column, FrameLayout.LayoutParams(MATCH, MATCH))
+                  root.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob ->
+                      if (b - t != ob - ot) resizeDesktopKeyboard(b - t)
+                  }
+                  renderDesktopKeyboard()''')
+          change('                (handle.layoutParams as FrameLayout.LayoutParams).setMargins(0, 0, i.right + dp(8), i.bottom + dp(8))\n                keyboardShown = insets.isVisible(WindowInsets.Type.ime())', '''                keyboardImeBottom = i.bottom
+                          keyboardImeRight = i.right
+                          updateKeyboardHandle()''')
+          change('            DesktopState.focused = 0\n            updateTaskButtons()', '            DesktopState.focused = 0\n            keyboardManual = false\n            setDesktopKeyboard(false)\n            updateTaskButtons()')
+          change('        if (old != w.tid) {\n            val active = compositor.textInputToplevel == w.tid', '        if (old != w.tid) {\n            keyboardManual = false\n            setDesktopKeyboard(false)\n            val active = compositor.textInputToplevel == w.tid')
+          start = s.index('    fun showKeyboard(w: DesktopWindowView, show: Boolean) {')
+          end = s.index('    override fun dispatchKeyEvent(event: KeyEvent): Boolean {', start)
+          s = s[:start] + r'''    private fun physicalKeyboardAttached(): Boolean =
+                  android.view.InputDevice.getDeviceIds().any { id ->
+                      val d = android.view.InputDevice.getDevice(id)
+                      d != null && !d.isVirtual && d.keyboardType == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC
+                  }
+
+              private fun resizeDesktopKeyboard(rootHeight: Int) {
+                  if (!::desktopKeyboard.isInitialized || rootHeight <= 0) return
+                  val portrait = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+                  val fraction = if (keyboardLarge) 0.52f else if (portrait) 0.32f else 0.42f
+                  val h = (rootHeight * fraction).roundToInt().coerceAtMost(dp(if (keyboardLarge) 340 else 280))
+                  val lp = desktopKeyboard.layoutParams
+                  if (h > 0 && lp.height != h) {
+                      lp.height = h
+                      desktopKeyboard.layoutParams = lp
+                  }
+                  updateKeyboardHandle()
+              }
+
+              private fun updateKeyboardHandle() {
+                  if (!::handle.isInitialized || !::desktopKeyboard.isInitialized) return
+                  val kb = if (keyboardShown) desktopKeyboard.layoutParams.height.coerceAtLeast(0) else 0
+                  val lp = handle.layoutParams as? FrameLayout.LayoutParams ?: return
+                  val right = keyboardImeRight + dp(8)
+                  val bottom = keyboardImeBottom + kb + dp(8)
+                  if (lp.rightMargin != right || lp.bottomMargin != bottom) {
+                      lp.setMargins(0, 0, right, bottom)
+                      handle.layoutParams = lp
+                  }
+              }
+
+              private fun setDesktopKeyboard(show: Boolean) {
+                  if (!::desktopKeyboard.isInitialized) return
+                  keyboardShown = show
+                  desktopKeyboard.visibility = if (show) View.VISIBLE else View.GONE
+                  if (!show) {
+                      keyboardShift = false
+                      keyboardCtrl = false
+                      keyboardAlt = false
+                      keyboardFn = false
+                  }
+                  if (show) renderDesktopKeyboard()
+                  resizeDesktopKeyboard((desktopKeyboard.parent as View).height)
+                  updateKeyboardHandle()
+              }
+
+              fun showKeyboard(w: DesktopWindowView, show: Boolean) {
+                  if (DesktopState.focused != w.tid) return
+                  if (show) {
+                      if (!keyboardManual && physicalKeyboardAttached()) return
+                      getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(w.content.windowToken, 0)
+                      setDesktopKeyboard(true)
+                  } else if (!keyboardManual) {
+                      setDesktopKeyboard(false)
+                  }
+              }
+
+              fun toggleKeyboard() {
+                  val w = windows[DesktopState.focused] ?: return
+                  keyboardManual = !keyboardShown
+                  if (keyboardShown) setDesktopKeyboard(false) else showKeyboard(w, true)
+              }
+
+              private data class DeskKey(val label: String, val code: Int = 0, val weight: Float = 1f, val extraShift: Boolean = false)
+
+              private fun renderDesktopKeyboard() {
+                  if (!::desktopKeyboard.isInitialized) return
+                  desktopKeyboard.removeAllViews()
+                  fun k(label: String, code: Int, weight: Float = 1f) = DeskKey(label, code, weight)
+                  fun letters(chars: String) = chars.map { ch ->
+                      k(if (keyboardShift) ch.uppercaseChar().toString() else ch.toString(), KeyEvent.KEYCODE_A + (ch - 'a'))
+                  }
+                  fun numberKeys(): List<DeskKey> = (1..10).map { i ->
+                      val digit = i % 10
+                      val plain = digit.toString()
+                      val shifted = "!@#$%^&*()"[i - 1].toString()
+                      k(if (keyboardShift) shifted else plain, KeyEvent.KEYCODE_0 + digit)
+                  }
+                  fun symbol(plain: String, shifted: String, code: Int) = k(if (keyboardShift) shifted else plain, code)
+                  addClipboardBar()
+                  val top = if (keyboardFn) numberKeys() else letters("qwertyuiop")
+                  val row2 = if (keyboardFn) listOf(symbol("@", "@", KeyEvent.KEYCODE_2).copy(extraShift = true), symbol("#", "#", KeyEvent.KEYCODE_3).copy(extraShift = true), symbol("$", "$", KeyEvent.KEYCODE_4).copy(extraShift = true), symbol("-", "_", KeyEvent.KEYCODE_MINUS), symbol("=", "+", KeyEvent.KEYCODE_EQUALS), symbol("[", "{", KeyEvent.KEYCODE_LEFT_BRACKET), symbol("]", "}", KeyEvent.KEYCODE_RIGHT_BRACKET), symbol(";", ":", KeyEvent.KEYCODE_SEMICOLON), k("Tab", KeyEvent.KEYCODE_TAB)) else letters("asdfghjkl")
+                  val row3 = if (keyboardFn) listOf(k("Esc", KeyEvent.KEYCODE_ESCAPE), k("Ctrl", -2), k("Alt", -3), k("←", KeyEvent.KEYCODE_DPAD_LEFT), k("↑", KeyEvent.KEYCODE_DPAD_UP), k("↓", KeyEvent.KEYCODE_DPAD_DOWN), k("→", KeyEvent.KEYCODE_DPAD_RIGHT), k("⌫", KeyEvent.KEYCODE_DEL, 1.4f)) else listOf(k("⇧", -1, 1.4f)) + letters("zxcvbnm") + k("⌫", KeyEvent.KEYCODE_DEL, 1.4f)
+                  val row4 = listOf(k(if (keyboardFn) "ABC" else "?123", -4, 1.5f), symbol(",", "<", KeyEvent.KEYCODE_COMMA), k("space", KeyEvent.KEYCODE_SPACE, 4.5f), symbol(".", ">", KeyEvent.KEYCODE_PERIOD), symbol("/", "?", KeyEvent.KEYCODE_SLASH), k("↵", KeyEvent.KEYCODE_ENTER, 1.5f))
+                  for (keys in listOf(top, row2, row3, row4)) {
+                      val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                      desktopKeyboard.addView(row, LinearLayout.LayoutParams(MATCH, 0, 1f))
+                      for (key in keys) {
+                          val selected = when (key.code) {
+                              -1 -> keyboardShift
+                              -2 -> keyboardCtrl
+                              -3 -> keyboardAlt
+                              -4 -> keyboardFn
+                              else -> false
+                          }
+                          val button = TextView(this).apply {
+                              text = key.label
+                              contentDescription = key.label
+                              gravity = Gravity.CENTER
+                              textSize = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) 15f else 17f
+                              maxLines = 1
+                              setTextColor(Color.WHITE)
+                              isFocusable = false
+                              isFocusableInTouchMode = false
+                              background = GradientDrawable().apply {
+                                  cornerRadius = dp(6).toFloat()
+                                  setColor(if (selected) Color.rgb(47, 110, 175) else if (key.code < 0) Color.rgb(55, 67, 80) else Color.rgb(65, 72, 80))
+                              }
+                              setOnClickListener { pressDesktopKey(key) }
+                          }
+                          row.addView(button, LinearLayout.LayoutParams(0, MATCH, key.weight).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
+                      }
+                  }
+              }
+
+              private fun clipboardText(): String? {
+                  if (!hasWindowFocus()) return null
+                  val cm = getSystemService(android.content.ClipboardManager::class.java)
+                  val clip = cm.primaryClip ?: return null
+                  if (clip.itemCount == 0) return null
+                  return clip.getItemAt(0).text?.toString()?.takeIf { it.isNotEmpty() }
+              }
+
+              private fun addClipboardBar() {
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  desktopKeyboard.addView(bar, LinearLayout.LayoutParams(MATCH, dp(34)))
+                  val pill = TextView(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(12), 0, dp(12), 0)
+                      setTextColor(Color.WHITE)
+                      textSize = 12f
+                      maxLines = 1
+                      ellipsize = android.text.TextUtils.TruncateAt.END
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(18).toFloat()
+                          setColor(Color.rgb(65, 72, 80))
+                      }
+                      isFocusable = false
+                      setOnClickListener {
+                          val value = clipboardText() ?: return@setOnClickListener
+                          val target = windows[DesktopState.focused] ?: return@setOnClickListener
+                          fun insert() {
+                              if (windows[DesktopState.focused] !== target) return
+                              val ok = target.input.createInputConnection(android.view.inputmethod.EditorInfo()).commitText(value, 1)
+                              if (!ok) android.widget.Toast.makeText(this@DesktopActivity, "Paste not accepted by this window", android.widget.Toast.LENGTH_SHORT).show()
+                          }
+                          if (value.contains('\n') || value.contains('\r')) {
+                              android.app.AlertDialog.Builder(this@DesktopActivity)
+                                  .setTitle("Paste multiple lines?")
+                                  .setMessage("Terminal commands may execute when pasted.")
+                                  .setNegativeButton("Cancel", null)
+                                  .setPositiveButton("Paste") { _, _ -> insert() }.show()
+                          } else insert()
+                      }
+                  }
+                  bar.addView(pill, LinearLayout.LayoutParams(0, dp(30), 1f))
+                  bar.addView(TextView(this).apply {
+                      text = "⌄"
+                      textSize = 22f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                      setOnClickListener { keyboardManual = false; setDesktopKeyboard(false) }
+                  }, LinearLayout.LayoutParams(dp(42), MATCH))
+                  fun refresh() {
+                      val value = clipboardText()
+                      pill.visibility = if (value == null) View.INVISIBLE else View.VISIBLE
+                      pill.text = value?.let { "▣  " + it.replace('\n', ' ').replace('\r', ' ').take(100) } ?: ""
+                  }
+                  refresh()
+                  bar.post(object : Runnable {
+                      override fun run() {
+                          if (!bar.isAttachedToWindow || !keyboardShown) return
+                          refresh()
+                          bar.postDelayed(this, 750L)
+                      }
+                  })
+              }
+
+              private fun pressDesktopKey(key: DeskKey) {
+                  when (key.code) {
+                      -1 -> keyboardShift = !keyboardShift
+                      -2 -> keyboardCtrl = !keyboardCtrl
+                      -3 -> keyboardAlt = !keyboardAlt
+                      -4 -> keyboardFn = !keyboardFn
+                      -5 -> {
+                          keyboardLarge = !keyboardLarge
+                          resizeDesktopKeyboard((desktopKeyboard.parent as View).height)
+                      }
+                      -6 -> {
+                          keyboardManual = false
+                          setDesktopKeyboard(false)
+                          return
+                      }
+                      else -> {
+                          val w = windows[DesktopState.focused] ?: return
+                          val modifiers = mutableListOf<Pair<Int, Int>>()
+                          if (keyboardShift || key.extraShift) modifiers.add(KeyEvent.KEYCODE_SHIFT_LEFT to (KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON))
+                          if (keyboardCtrl) modifiers.add(KeyEvent.KEYCODE_CTRL_LEFT to (KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON))
+                          if (keyboardAlt) modifiers.add(KeyEvent.KEYCODE_ALT_LEFT to (KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON))
+                          val now = android.os.SystemClock.uptimeMillis()
+                          var meta = 0
+                          fun emit(action: Int, code: Int) {
+                              w.input.key(KeyEvent(now, android.os.SystemClock.uptimeMillis(), action, code, 0, meta))
+                          }
+                          for ((code, mask) in modifiers) { meta = meta or mask; emit(KeyEvent.ACTION_DOWN, code) }
+                          emit(KeyEvent.ACTION_DOWN, key.code)
+                          emit(KeyEvent.ACTION_UP, key.code)
+                          for ((code, mask) in modifiers.asReversed()) { meta = meta and mask.inv(); emit(KeyEvent.ACTION_UP, code) }
+                          if (!keyboardShift && !keyboardCtrl && !keyboardAlt) return
+                          keyboardShift = false
+                          keyboardCtrl = false
+                          keyboardAlt = false
+                      }
+                  }
+                  renderDesktopKeyboard()
+              }
+
+          ''' + s[end:]
+          change('        val w = windows[DesktopState.focused]\n        if (w != null && menu?.isShowing != true && w.input.key(event)) return true', '''        if (keyboardShown && event.action == KeyEvent.ACTION_DOWN && event.device?.isVirtual == false &&
+                      event.device?.keyboardType == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                      keyboardManual = false
+                      setDesktopKeyboard(false)
+                  }
+                  val w = windows[DesktopState.focused]
+                  if (w != null && menu?.isShowing != true && w.input.key(event)) return true''')
+          # Desktop shortcut layer: keep all window and keyboard behavior from V6.
+          change('    private var keyboardShown = false', '''    private var keyboardShown = false
+              private lateinit var shortcutScroll: HorizontalScrollView
+              private lateinit var shortcutColumns: LinearLayout
+              private var appLoadGeneration = 0''')
+          change('        area.clipChildren = true', '''        area.clipChildren = true
+                  shortcutColumns = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.TOP
+                      setPadding(dp(6), dp(6), dp(6), dp(6))
+                  }
+                  shortcutScroll = HorizontalScrollView(this).apply {
+                      isHorizontalScrollBarEnabled = false
+                      isFillViewport = false
+                      isFocusable = false
+                      addView(shortcutColumns, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, MATCH))
+                  }
+                  area.addView(shortcutScroll, FrameLayout.LayoutParams(MATCH, MATCH))''')
+          change('            else if (b - t != ob - ot) area.post { fitWindows(full = false) }', '''            else if (b - t != ob - ot) area.post { fitWindows(full = false) }
+                      if (b - t != ob - ot || r - l != orr - ol)
+                          area.post { renderDesktopShortcuts() }''')
+          # Refresh the installed-app list when returning from Settings/Install.
+          # Remove the original onCreate load, leaving a single onResume load.
+          change('        loadApps()\n        // Every toplevel belongs', '        // Every toplevel belongs')
+          change('        reloadWallpaper()\n        applyImmersiveDesktop()', '        reloadWallpaper()\n        applyImmersiveDesktop()\n        loadApps()')
+          change('    private fun loadApps() {\n        Thread {', '    private fun loadApps() {\n        val generation = ++appLoadGeneration\n        Thread {')
+          change('            entries = list\n            val apps = LinuxApps(applicationContext)', '            val apps = LinuxApps(applicationContext)')
+          change('            runOnUiThread {\n                icons.putAll(loaded)', '''            runOnUiThread {
+                          if (isDestroyed || isFinishing || generation != appLoadGeneration) return@runOnUiThread
+                          entries = list
+                          icons.clear()
+                          icons.putAll(loaded)
+                          renderDesktopShortcuts()''')
+          change('        val apps = entries\n        if (apps.isEmpty()) {', '''        row("Desktop shortcuts…", null, R.drawable.ic_tab_settings) { chooseDesktopShortcuts() }
+                  val apps = entries
+                  if (apps.isEmpty()) {''')
+          change('    private fun launch(e: DesktopEntry) {', r'''    private fun pinnedDesktopIds(): Set<String> =
+                  getSharedPreferences("desktop_shortcuts", MODE_PRIVATE)
+                      .getStringSet("pinned_apps", emptySet())?.toSet() ?: emptySet()
+          
+              private fun saveDesktopIds(ids: Set<String>) {
+                  getSharedPreferences("desktop_shortcuts", MODE_PRIVATE).edit()
+                      .putStringSet("pinned_apps", ids.toSet()).apply()
+                  renderDesktopShortcuts()
+              }
+          
+              private fun chooseDesktopShortcuts() {
+                  val apps = entries.sortedBy { it.name.lowercase() }
+                  if (apps.isEmpty()) {
+                      Toast.makeText(this, "No applications found yet. Open Install or return to the desktop.", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val selected = pinnedDesktopIds()
+                  val checked = BooleanArray(apps.size) { apps[it].id in selected }
+                  android.app.AlertDialog.Builder(this)
+                      .setTitle("Desktop shortcuts")
+                      .setMultiChoiceItems(apps.map { it.name }.toTypedArray(), checked) { _, index, value ->
+                          checked[index] = value
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .setPositiveButton("Apply") { _, _ ->
+                          // Preserve entries not currently visible in the app list.
+                          val visibleIds = apps.map { it.id }.toSet()
+                          val keep = selected - visibleIds
+                          saveDesktopIds(keep + apps.filterIndexed { index, _ -> checked[index] }.map { it.id })
+                      }
+                      .show()
+              }
+          
+              private fun renderDesktopShortcuts() {
+                  if (!::shortcutColumns.isInitialized || !::area.isInitialized || isDestroyed) return
+                  val selected = pinnedDesktopIds()
+                  val apps = entries.filter { it.id in selected }.sortedBy { it.name.lowercase() }
+                  shortcutColumns.removeAllViews()
+                  val rows = ((area.height - dp(12)) / dp(88)).coerceAtLeast(1)
+                  for (group in apps.chunked(rows)) {
+                      val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                      shortcutColumns.addView(col, LinearLayout.LayoutParams(dp(94), ViewGroup.LayoutParams.WRAP_CONTENT))
+                      for (entry in group) {
+                          val tile = LinearLayout(this).apply {
+                              orientation = LinearLayout.VERTICAL
+                              gravity = Gravity.CENTER
+                              setPadding(dp(3), dp(3), dp(3), dp(3))
+                              contentDescription = "Open ${entry.name}"
+                              isFocusable = false
+                              background = GradientDrawable().apply {
+                                  setColor(0x30000000)
+                                  cornerRadius = dp(8).toFloat()
+                              }
+                              setOnClickListener { launch(entry) }
+                              setOnLongClickListener {
+                                  android.app.AlertDialog.Builder(this@DesktopActivity)
+                                      .setTitle(entry.name)
+                                      .setMessage("Remove this desktop shortcut? The application will stay installed.")
+                                      .setNegativeButton("Cancel", null)
+                                      .setPositiveButton("Remove") { _, _ ->
+                                          saveDesktopIds(pinnedDesktopIds() - entry.id)
+                                      }
+                                      .show()
+                                  true
+                              }
+                          }
+                          val icon = ImageView(this).apply {
+                              scaleType = ImageView.ScaleType.FIT_CENTER
+                              val bitmap = icons[entry.id]
+                              if (bitmap != null) setImageBitmap(bitmap) else setImageResource(R.drawable.ic_penguin)
+                          }
+                          tile.addView(icon, LinearLayout.LayoutParams(dp(38), dp(38)))
+                          tile.addView(TextView(this).apply {
+                              text = entry.name
+                              gravity = Gravity.CENTER
+                              textSize = 11f
+                              maxLines = 2
+                              ellipsize = TextUtils.TruncateAt.END
+                              setTextColor(Color.WHITE)
+                              setShadowLayer(3f, 0f, 1f, Color.BLACK)
+                              setPadding(0, dp(4), 0, 0)
+                          }, LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT))
+                          col.addView(tile, LinearLayout.LayoutParams(MATCH, dp(84)).apply {
+                              setMargins(dp(2), dp(2), dp(2), dp(2))
+                          })
+                      }
+                  }
+              }
+          
+              private fun launch(e: DesktopEntry) {''')
+          # Prevent Gboard from opening through desktop content focus; the separate single-app mode is untouched.
+          p.write_text(s)
+          p = Path('app/src/main/kotlin/app/droidnative/display/desktop/DesktopWindowView.kt')
+          s = p.read_text()
+          change('override fun onCheckIsTextEditor() = true', 'override fun onCheckIsTextEditor() = false')
+          change('override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection =\n            input.createInputConnection(outAttrs)', 'override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? = null')
+          p.write_text(s)
+          p = Path('app/build.gradle.kts')
+          s = p.read_text()
+          old = 'applicationId = "app.droidnative"'
+          assert s.count(old) == 1
+          s = s.replace(old, 'applicationId = "app.droidnative.fullscreen.v10"')
+          old = 'abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, 'abiFilters += listOf("arm64-v8a")'))
+          p = Path('app/src/main/AndroidManifest.xml')
+          s = p.read_text()
+          p.write_text(s.replace('android:taskAffinity="app.droidnative.desktop"', 'android:taskAffinity="${applicationId}.desktop"'))
+          p = Path('app/src/main/res/values/strings.xml')
+          s = p.read_text()
+          p.write_text(s.replace('name="app_name">DroidNative<', 'name="app_name">DroidNative Fullscreen V10<'))
+          PY
+          git diff --check
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl patch python3 python3-mako libexpat1-dev xz-utils meson ninja-build pkg-config autoconf automake libtool bison flex gperf rsync
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK missing}}"
+          # yes receives SIGPIPE once sdkmanager has consumed its answers.
+          (yes | sdkmanager --licenses) || true
+          sdkmanager --sdk_root="$SDK" --install 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;29.0.14206865' 'cmake;4.1.2'
+          test -f "$SDK/platforms/android-37.0/android.jar"
+          # Compatibility for tooling that still resolves API 37 without .0.
+          if [ ! -e "$SDK/platforms/android-37" ]; then
+            ln -s android-37.0 "$SDK/platforms/android-37"
+          fi
+          printf 'sdk.dir=%s\n' "$SDK" > local.properties
+      - name: Build ARM64 native libraries
+        run: bash native-host/build.sh arm64-v8a
+      - name: Build debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assemblePlayDebug
+      - name: Save APK and source patch
+        run: |
+          mkdir -p output
+          cp app/build/outputs/apk/play/debug/app-play-debug.apk output/DroidNative-Fullscreen-V10.apk
+          git diff > output/fullscreen-source.patch
+          git rev-parse HEAD > output/upstream-commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DroidNative-Fullscreen-V10
+          path: output/
+          if-no-files-found: error
+
