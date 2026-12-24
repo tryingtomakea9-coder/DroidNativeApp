@@ -1830,6 +1830,56 @@ jobs:
             ln -s android-37.0 "$SDK/platforms/android-37"
           fi
           printf 'sdk.dir=%s\n' "$SDK" > local.properties
+      - name: Resolve Gradle plugins from official repositories
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The plugin marker could not be resolved in the last build.
+          # Keep Kotlin/AGP versions unchanged: use its implementation artifact
+          # directly and avoid asking Google Maven for JetBrains Kotlin artifacts.
+          python3 - <<'DN_GRADLE_REPOSITORIES'
+          from pathlib import Path
+          p = Path('settings.gradle.kts')
+          s = p.read_text()
+          old = "pluginManagement {"
+          assert s.count(old) == 1, "Unexpected pluginManagement block"
+          s = s.replace(old, """pluginManagement {
+              resolutionStrategy {
+                  eachPlugin {
+                      if (requested.id.id == "org.jetbrains.kotlin.plugin.compose") {
+                          useModule("org.jetbrains.kotlin:compose-compiler-gradle-plugin:${requested.version}")
+                      }
+                  }
+              }""")
+          old = "        google()\n        mavenCentral()"
+          assert s.count(old) == 2, "Unexpected repository configuration"
+          s = s.replace(old, """        google {
+                      content { excludeGroupByRegex("org[.]jetbrains[.]kotlin.*") }
+                  }
+                  maven {
+                      url = uri(System.getenv("DN_MAVEN_CENTRAL_URL")
+                          ?: "https://repo.maven.apache.org/maven2")
+                  }""")
+          p.write_text(s)
+          DN_GRADLE_REPOSITORIES
+          chmod +x gradlew
+          # Resolve before the native build. Retry external repository failures
+          # using only Maven Central's two official HTTPS endpoints.
+          for attempt in 1 2 3; do
+            if [[ "$attempt" = 2 ]]; then
+              export DN_MAVEN_CENTRAL_URL="https://repo1.maven.org/maven2"
+            else
+              export DN_MAVEN_CENTRAL_URL="https://repo.maven.apache.org/maven2"
+            fi
+            echo "Gradle resolution attempt $attempt: $DN_MAVEN_CENTRAL_URL"
+            if ./gradlew --no-daemon --info --stacktrace help; then
+              printf 'DN_MAVEN_CENTRAL_URL=%s\n' "$DN_MAVEN_CENTRAL_URL" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            if [[ "$attempt" != 3 ]]; then sleep "$((attempt * 10))"; fi
+          done
+          echo "::error::Gradle plugin resolution failed on the official repositories."
+          exit 1
       - name: Build ARM64 native libraries (verified V10 graphics reuse)
         shell: bash
         env:
@@ -1890,11 +1940,11 @@ jobs:
       - name: Test rootfs archive extraction
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon testPlayDebugUnitTest --tests app.droidnative.TarExtractorTest
+          ./gradlew --no-daemon --stacktrace testPlayDebugUnitTest --tests app.droidnative.TarExtractorTest
       - name: Build debug APK
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon assemblePlayDebug
+          ./gradlew --no-daemon --stacktrace assemblePlayDebug
       - name: Save APK and source patch
         run: |
           mkdir -p output
