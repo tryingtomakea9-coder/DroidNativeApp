@@ -6,6 +6,7 @@ on:
       - '.github/workflows/droidnative-fullscreen-v10-restore.yml'
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -1829,8 +1830,63 @@ jobs:
             ln -s android-37.0 "$SDK/platforms/android-37"
           fi
           printf 'sdk.dir=%s\n' "$SDK" > local.properties
-      - name: Build ARM64 native libraries
-        run: bash native-host/build.sh arm64-v8a
+      - name: Build ARM64 native libraries (verified V10 graphics reuse)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The restore UI does not modify native-host. Reuse the exact static-linked
+          # virgl executable from our successful V10 ARM64 build (artifact 17700373846).
+          # Refuse reuse if the native sources change or any integrity check fails.
+          BASE_TREE=3173b24e42169fe13cbbb002ca8ba98d73db2479
+          if [[ "$(git rev-parse HEAD:native-host)" != "$BASE_TREE" ]] || ! git diff --quiet HEAD -- native-host; then
+            echo "::notice::Native-host sources changed; building from verified upstream sources instead."
+            bash native-host/build.sh arm64-v8a
+            exit 0
+          fi
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          if ! curl --fail --silent --show-error --location --retry 2 --max-time 180 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -o "$temp/v10.zip" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/17700373846/zip"; then
+            echo "::warning::Original V10 artifact unavailable; falling back to the normal checksum-verified native build."
+            bash native-host/build.sh arm64-v8a
+            exit 0
+          fi
+          echo "801e27f0ed4be84dc4bc235884f6f18f70df8270813df5fd41652e0220b2baef  $temp/v10.zip" | sha256sum -c
+          unzip -p "$temp/v10.zip" upstream-commit.txt | grep -Fxq 69eda88c8ede5a867d23fe67d47c4ac16b73b066
+          unzip -p "$temp/v10.zip" DroidNative-Fullscreen-V10.apk > "$temp/v10.apk"
+          unzip -p "$temp/v10.apk" lib/arm64-v8a/libvirgl-server.so > "$temp/libvirgl-server.so"
+          echo "98f5d5e481c56888b7ec93d3f033d119ecb9a3b4a18439f88b192a5da30ca1fe  $temp/libvirgl-server.so" | sha256sum -c
+          readelf -h "$temp/libvirgl-server.so" | grep -Eq 'Machine:[[:space:]]+AArch64'
+          export DN_VERIFIED_VIRGL_ARM64="$temp/libvirgl-server.so"
+          python3 - <<'DN_NATIVE_REUSE'
+          from pathlib import Path
+          p = Path('native-host/build.sh')
+          s = p.read_text()
+          def change(old, new):
+              global s
+              assert s.count(old) == 1, f'Unexpected native host source: {old}'
+              s = s.replace(old, new)
+          change('    fetch_virgl_sources\n',
+                 '    if [ -z "${DN_VERIFIED_VIRGL_ARM64:-}" ]; then fetch_virgl_sources; fi\n')
+          change('        build_virgl "$abi" "$bdir"\n',
+                 '        if [ -z "${DN_VERIFIED_VIRGL_ARM64:-}" ]; then build_virgl "$abi" "$bdir"; fi\n')
+          change('    "$TC/llvm-strip" -o "$dst/libvirgl-server.so" "$bdir/virgl-build/vtest/virgl_test_server"',
+                 '''    if [ -n "${DN_VERIFIED_VIRGL_ARM64:-}" ]; then
+                  [ "$abi" = arm64-v8a ] || { echo "Verified library is ARM64 only" >&2; exit 1; }
+                  cp "$DN_VERIFIED_VIRGL_ARM64" "$dst/libvirgl-server.so"
+              else
+                  "$TC/llvm-strip" -o "$dst/libvirgl-server.so" "$bdir/virgl-build/vtest/virgl_test_server"
+              fi''')
+          p.write_text(s)
+          DN_NATIVE_REUSE
+          bash -n native-host/build.sh
+          bash native-host/build.sh arm64-v8a
+          echo "98f5d5e481c56888b7ec93d3f033d119ecb9a3b4a18439f88b192a5da30ca1fe  app/src/main/jniLibs/arm64-v8a/libvirgl-server.so" | sha256sum -c
       - name: Test rootfs archive extraction
         run: |
           chmod +x gradlew
