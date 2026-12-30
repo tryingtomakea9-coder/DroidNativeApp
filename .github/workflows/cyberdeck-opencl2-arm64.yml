@@ -24,14 +24,25 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ninja-build cmake
+          sudo apt-get install -y ninja-build cmake git curl unzip python3 file binutils
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           NDK="$SDK/ndk/$NDK_VERSION"
-          if [ ! -d "$NDK" ]; then
-            sdkmanager --install "ndk;$NDK_VERSION"
+          if [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
+            # This runner does not have sdkmanager. Download the pinned official NDK directly.
+            NDK="$RUNNER_TEMP/android-ndk-r27c"
+            ZIP="$RUNNER_TEMP/android-ndk-r27c-linux.zip"
+            curl --fail --location --retry 3 --retry-all-errors --silent --show-error \
+              "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip" -o "$ZIP"
+            echo "090e8083a715fdb1a3e402d0763c388abb03fb4e  $ZIP" | sha1sum -c -
+            unzip -q "$ZIP" -d "$RUNNER_TEMP"
+            rm -f "$ZIP"
           fi
           test -f "$NDK/build/cmake/android.toolchain.cmake"
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
           echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "Using Android NDK: $NDK"
+          cmake --version
+          ninja --version
 
       - name: Get upstream source
         shell: bash
@@ -57,9 +68,9 @@ jobs:
             -DBUILD_TESTING=OFF \
             -DBUILD_SHARED_LIBS=ON
           cmake --build build-opencl --parallel 2
-          LIB="$(find "$GITHUB_WORKSPACE/build-opencl" -name libOpenCL.so -type f | head -n 1)"
+          LIB="$(find "$GITHUB_WORKSPACE/build-opencl" -name libOpenCL.so -type f -print -quit)"
           if [ -z "$LIB" ]; then
-            LIB="$(find "$GITHUB_WORKSPACE/build-opencl" -name libOpenCL.so | head -n 1)"
+            LIB="$(find "$GITHUB_WORKSPACE/build-opencl" -name libOpenCL.so -print -quit)"
           fi
           test -f "$LIB"
           echo "OPENCL_LIB=$LIB" >> "$GITHUB_ENV"
