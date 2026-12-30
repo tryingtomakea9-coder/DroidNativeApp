@@ -1,0 +1,178 @@
+name: Cyberdeck - Adreno 619 Legacy OpenCL Compatibility
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NDK_VERSION: "27.2.12479018"
+      LLAMA_COMMIT: "46974534e211561782ef15fe145db495d09871de"
+    steps:
+      - name: Prepare Android build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake git curl unzip python3 file binutils
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK="$SDK/ndk/$NDK_VERSION"
+          if [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
+            # This runner does not have sdkmanager. Download the pinned official NDK directly.
+            NDK="$RUNNER_TEMP/android-ndk-r27c"
+            ZIP="$RUNNER_TEMP/android-ndk-r27c-linux.zip"
+            curl --fail --location --retry 3 --retry-all-errors --silent --show-error \
+              "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip" -o "$ZIP"
+            echo "090e8083a715fdb1a3e402d0763c388abb03fb4e  $ZIP" | sha1sum -c -
+            unzip -q "$ZIP" -d "$RUNNER_TEMP"
+            rm -f "$ZIP"
+          fi
+          test -f "$NDK/build/cmake/android.toolchain.cmake"
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "Using Android NDK: $NDK"
+          cmake --version
+          ninja --version
+
+      - name: Get upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Clone only official upstream repositories.
+          git init llama-src
+          git -C llama-src remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C llama-src fetch --depth 1 origin "$LLAMA_COMMIT"
+          git -C llama-src checkout --detach FETCH_HEAD
+          test "$(git -C llama-src rev-parse HEAD)" = "$LLAMA_COMMIT"
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git opencl-headers
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git opencl-loader
+          git -C llama-src rev-parse HEAD > llama-commit.txt
+
+      - name: Guard DP4A kernels on legacy OpenCL drivers
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("llama-src/ggml/src/ggml-opencl/ops/mul_mat_adreno.cpp")
+          source = path.read_text()
+          # The pinned revision eagerly builds ten DP4A GEMMs even on drivers
+          # without cl_khr_integer_dot_product. Their dispatch paths already
+          # check both has_integer_dot and the kernel pointer.
+          pattern = re.compile(r"^([ \t]*// gemm_noshuffle_[^\n]*_dp4a[^\n]*\n)([ \t]*)\{", re.M)
+          matches = list(pattern.finditer(source))
+          expected = 10
+          if len(matches) != expected:
+              raise SystemExit(f"Expected {expected} unguarded DP4A blocks, found {len(matches)}")
+          for m in matches:
+              print("Guarding:", m.group(1).strip())
+          patched, count = pattern.subn(
+              lambda m: m.group(1) + m.group(2) + "if (backend_ctx->has_integer_dot) {",
+              source,
+          )
+          if count != expected or pattern.search(patched):
+              raise SystemExit("DP4A guard validation failed")
+          path.write_text(patched)
+          PY
+          git -C llama-src diff --check
+          git -C llama-src diff --stat
+          git -C llama-src diff > adreno619-compat.patch
+
+      - name: Build Android OpenCL import library
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S opencl-loader -B build-opencl -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_static \
+            -DOPENCL_ICD_LOADER_HEADERS_DIR="$GITHUB_WORKSPACE/opencl-headers" \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_SHARED_LIBS=ON
+          cmake --build build-opencl --parallel 2
+          LIB="$(find "$GITHUB_WORKSPACE/build-opencl" -name libOpenCL.so -type f -print -quit)"
+          if [ -z "$LIB" ]; then
+            LIB="$(find "$GITHUB_WORKSPACE/build-opencl" -name libOpenCL.so -print -quit)"
+          fi
+          test -f "$LIB"
+          echo "OPENCL_LIB=$LIB" >> "$GITHUB_ENV"
+
+      - name: Compile llama.cpp for OpenCL 2.0 and Android ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S llama-src -B build-llama -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_static \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_BACKEND_DL=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_VULKAN=OFF \
+            -DGGML_HEXAGON=OFF \
+            -DGGML_OPENCL=ON \
+            -DGGML_OPENCL_TARGET_VERSION=200 \
+            -DGGML_OPENCL_EMBED_KERNELS=ON \
+            -DGGML_OPENCL_USE_ADRENO_KERNELS=ON \
+            -DGGML_OPENCL_USE_ADRENO_BIN_KERNELS=OFF \
+            -DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF \
+            -DOpenCL_INCLUDE_DIR="$GITHUB_WORKSPACE/opencl-headers" \
+            -DOpenCL_LIBRARY="$OPENCL_LIB" \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=ON \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON
+          cmake --build build-llama --config Release --target llama-cli llama-server --parallel 3
+
+      - name: Package and inspect outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cyberdeck-adreno619-compat-arm64
+          cp build-llama/bin/llama-cli build-llama/bin/llama-server dist/cyberdeck-adreno619-compat-arm64/
+          cp llama-commit.txt adreno619-compat.patch dist/cyberdeck-adreno619-compat-arm64/
+          if [ -f llama-src/LICENSE ]; then
+            cp llama-src/LICENSE dist/cyberdeck-adreno619-compat-arm64/LICENSE-llama.cpp.txt
+          fi
+          for bin in dist/cyberdeck-adreno619-compat-arm64/llama-{cli,server}; do
+            file "$bin"
+            readelf -h "$bin" | grep -E 'Class:|Machine:'
+            readelf -d "$bin" | grep NEEDED || true
+            readelf -h "$bin" | grep -q AArch64
+          done
+          # The vendor library is not distributed; use the phone's own driver.
+          cat > dist/cyberdeck-adreno619-compat-arm64/README.txt <<'EOF'
+          Cyberdeck Adreno 619 legacy OpenCL 2.0 Android ARM64 build
+          Target Android API 28+; intended for Snapdragon 695 / Adreno 619.
+          Compatibility patch: guard ten DP4A kernel initialization paths.
+          Experimental: GPU usability, correctness and speed must be tested on-device.
+          Extract the archive in Termux private executable storage, not on a noexec SD card.
+          Keep models on the SD card.
+          Test: LD_LIBRARY_PATH="/vendor/lib64:$PREFIX/lib" ./llama-cli --list-devices
+          If Android reports a missing driver or library, stop and inspect the exact error.
+          EOF
+          tar -C dist -czf dist/cyberdeck-adreno619-compat-arm64.tar.gz cyberdeck-adreno619-compat-arm64
+          (cd dist && sha256sum cyberdeck-adreno619-compat-arm64.tar.gz > SHA256SUMS)
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cyberdeck-Adreno619-Compat-ARM64
+          path: |
+            dist/cyberdeck-adreno619-compat-arm64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
