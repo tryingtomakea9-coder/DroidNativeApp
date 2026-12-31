@@ -1,0 +1,144 @@
+name: Cyberdeck Whisper ARM64
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/cyberdeck-whisper-arm64.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NDK_VERSION: "27.2.12479018"
+      WHISPER_COMMIT: "2eeeba56e9edd762b4b38467bab96c2517163158"
+    steps:
+      - name: Prepare Android NDK r27c
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake git curl unzip file binutils
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK="$SDK/ndk/$NDK_VERSION"
+          if [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
+            NDK="$RUNNER_TEMP/android-ndk-r27c"
+            ZIP="$RUNNER_TEMP/android-ndk-r27c-linux.zip"
+            curl --fail --location --retry 3 --retry-all-errors --silent --show-error \
+              "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip" -o "$ZIP"
+            echo "090e8083a715fdb1a3e402d0763c388abb03fb4e  $ZIP" | sha1sum -c -
+            unzip -q "$ZIP" -d "$RUNNER_TEMP"
+            rm -f "$ZIP"
+          fi
+          test -f "$NDK/build/cmake/android.toolchain.cmake"
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          cmake --version
+          ninja --version
+
+      - name: Fetch verified whisper.cpp v1.8.3 source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init whisper-src
+          git -C whisper-src remote add origin https://github.com/ggml-org/whisper.cpp.git
+          git -C whisper-src fetch --depth 1 origin "$WHISPER_COMMIT"
+          git -C whisper-src checkout --detach FETCH_HEAD
+          test "$(git -C whisper-src rev-parse HEAD)" = "$WHISPER_COMMIT"
+
+      - name: Cross-compile ARM64 Android speech engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Baseline ARMv8 NEON, CPU only: leaves the Adreno GPU available to SmallThinker.
+          cmake -S whisper-src -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_static \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ARM_ARCH=armv8-a \
+            -DGGML_CPU_ALL_VARIANTS=OFF \
+            -DGGML_BACKEND_DL=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_VULKAN=OFF \
+            -DGGML_OPENCL=OFF \
+            -DGGML_CUDA=OFF \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_EXAMPLES=ON \
+            -DWHISPER_BUILD_SERVER=ON \
+            -DWHISPER_CURL=OFF \
+            -DWHISPER_SDL2=OFF
+          cmake --build build --target whisper-cli whisper-server --parallel 2
+
+      - name: Validate and package isolated runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          PACK="package/cyberdeck-whisper-arm64"
+          mkdir -p "$PACK" output
+          LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for tool in whisper-cli whisper-server; do
+            test -f "build/bin/$tool"
+            install -m 755 "build/bin/$tool" "$PACK/$tool"
+            "$LLVM/llvm-strip" --strip-unneeded "$PACK/$tool"
+            "$LLVM/llvm-readelf" -h "$PACK/$tool" | grep -E 'Machine:.*AArch64'
+            "$LLVM/llvm-readelf" -l "$PACK/$tool" | grep -F '/system/bin/linker64'
+            "$LLVM/llvm-readelf" -d "$PACK/$tool" > "$PACK/$tool-dependencies.txt"
+            if grep -E 'NEEDED.*(libggml|libwhisper|libc\+\+_shared|libomp|libgomp)' "$PACK/$tool-dependencies.txt"; then
+              echo "Unexpected non-system shared dependency in $tool"; exit 1
+            fi
+            file "$PACK/$tool"
+          done
+          cp whisper-src/LICENSE "$PACK/LICENSE"
+          cp whisper-src/samples/jfk.wav "$PACK/test-speech.wav"
+          printf '%s\n' "$WHISPER_COMMIT" > "$PACK/whisper-commit.txt"
+          cat > "$PACK/start-whisper.sh" <<'SH'
+          #!/data/data/com.termux/files/usr/bin/bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "$0")" && pwd)"
+          MODEL="${CYBERDECK_WHISPER_MODEL:-$HOME/storage/external-1/CyberdeckAI/models/ggml-tiny-q5_1.bin}"
+          if [ ! -s "$MODEL" ]; then
+            echo "Whisper model missing: $MODEL" >&2
+            exit 1
+          fi
+          # Localhost only. No network upload; microphone data stays on this device.
+          exec "$HERE/whisper-server" -m "$MODEL" -t 2 -l auto -ng --host 127.0.0.1 --port 8097
+          SH
+          cat > "$PACK/test-whisper.sh" <<'SH'
+          #!/data/data/com.termux/files/usr/bin/bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "$0")" && pwd)"
+          MODEL="${CYBERDECK_WHISPER_MODEL:-$HOME/storage/external-1/CyberdeckAI/models/ggml-tiny-q5_1.bin}"
+          test -s "$MODEL" || { echo "Whisper model missing: $MODEL"; exit 1; }
+          echo "Testing Whisper model on an included short speech recording..."
+          exec "$HERE/whisper-cli" -m "$MODEL" -f "$HERE/test-speech.wav" -t 2 -l en -ng -nt
+          SH
+          chmod 755 "$PACK/start-whisper.sh" "$PACK/test-whisper.sh"
+          bash -n "$PACK/start-whisper.sh"
+          bash -n "$PACK/test-whisper.sh"
+          cat > "$PACK/README.txt" <<'TXT'
+          Cyberdeck Whisper ARM64 - whisper.cpp v1.8.3, Android API 28+
+          This runtime is separate from Cyberdeck's llama.cpp and Alloy Pro.
+          Copy the archive to accessible storage, then extract executables to
+          Termux private HOME (Android shared SD directories are often noexec).
+          Model: ~/storage/external-1/CyberdeckAI/models/ggml-tiny-q5_1.bin
+          Test: bash test-whisper.sh
+          Start local transcription: bash start-whisper.sh
+          Binding: http://127.0.0.1:8097/inference (multipart WAV)
+          CPU: 2 threads, ARM64, no GPU. Stop with Ctrl+C.
+          This is a loopback-only test server; do not expose it to a network.
+          TXT
+          (cd "$PACK" && sha256sum whisper-cli whisper-server test-speech.wav start-whisper.sh test-whisper.sh > SHA256SUMS)
+          tar -C package -czf output/cyberdeck-whisper-arm64.tar.gz cyberdeck-whisper-arm64
+          (cd output && sha256sum cyberdeck-whisper-arm64.tar.gz > SHA256SUMS)
+          tar -tzf output/cyberdeck-whisper-arm64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cyberdeck-Whisper-ARM64
+          path: output/
+          if-no-files-found: error
